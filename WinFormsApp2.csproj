@@ -1,0 +1,53 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Keep the standalone replacement project out of this application's build. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);SecurityReplacement\**;SecuritySource\**;SmartHomeLightingSystem\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="SmartHomeLightingSystem\**" />
+    <EmbeddedResource Remove="SmartHomeLightingSystem\**" />
+    <None Remove="SmartHomeLightingSystem\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Update="Properties\Resources.Designer.cs">
+      <DesignTime>True</DesignTime>
+      <AutoGen>True</AutoGen>
+      <DependentUpon>Resources.resx</DependentUpon>
+    </Compile>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Update="classes\auth.Triggers.resx">
+      <ManifestResourceName>WinFormsApp2.auth.Triggers</ManifestResourceName>
+    </EmbeddedResource>
+    <EmbeddedResource Update="UserControls\Energycontrol.MyDevices.resx;UserControls\Energycontrol.Peak.resx;UserControls\Energycontrol.Solar.resx;UserControls\Energycontrol.Summary.resx">
+      <ManifestResourceName>SmartHome.%(Filename)</ManifestResourceName>
+    </EmbeddedResource>
+    <EmbeddedResource Update="Properties\Resources.resx">
+      <Generator>ResXFileCodeGenerator</Generator>
+      <LastGenOutput>Resources.Designer.cs</LastGenOutput>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="SecuritySource\SecurityService.cs" Link="Security\SecurityService.cs" />
+    <Compile Include="SecuritySource\SecurityEvent.cs" Link="Security\SecurityEvent.cs" />
+    <Compile Include="SecuritySource\ISecurityRepository.cs" Link="Security\ISecurityRepository.cs" />
+    <Compile Include="SecuritySource\JsonSecurityRepository.cs" Link="Security\JsonSecurityRepository.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.3" />
+    <Using Include="WinFormsApp2.classes" />
+ 
+  </ItemGroup>
+
+</Project>

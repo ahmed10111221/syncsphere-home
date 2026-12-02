@@ -1,0 +1,8 @@
+USE SmartHomeDB;
+GO
+
+ALTER TABLE dbo.Rooms
+ALTER COLUMN RoomType NVARCHAR(50) NOT NULL;
+GO
+
+SELECT * FROM dbo.Rooms;
