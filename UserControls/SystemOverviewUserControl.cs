@@ -27,7 +27,8 @@ namespace WinFormsApp2.UserControls
         {
             int on = devices.Count(item => item.On && item.Online);
             int offline = devices.Count(item => !item.Online);
-            int average = devices.Count == 0 ? 0 : (int)Math.Round(devices.Average(item => item.Brightness));
+            int average = devices.Count == 0 ? 0 : (int)Math.Round(
+                devices.Average(item => item.Online ? item.Brightness : 0), MidpointRounding.AwayFromZero);
             gaugeBrightness.Value = average;
             lblOverallValue.Text = $"{average}%";
             lblOnRooms.Text = "Active lights";

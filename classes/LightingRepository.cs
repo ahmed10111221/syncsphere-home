@@ -1,4 +1,5 @@
 using System.Data;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 
 namespace WinFormsApp2.classes;
@@ -12,18 +13,24 @@ internal sealed record LightingDevice(int Id, int RoomId, string Room, string Ro
 internal sealed record LightingSample(int RoomId, int Brightness, DateTime Time);
 internal sealed record LightingRoom(int Id, string Name);
 internal sealed record LightingSnapshot(List<LightingDevice> Devices, List<LightingSample> History, List<LightingRoom> Rooms);
-internal enum LightingAction { Power, Brightness, Color, Favorite, Settings, Night, Relax }
+internal enum LightingAction { Power, Brightness, Color, Favorite, Settings, Night, Relax, ToggleAll }
 internal sealed record LightingChange(LightingAction Action, int? DeviceId = null, int? RoomId = null,
-    bool? On = null, int? Brightness = null, string? Color = null, bool? ExpectedPower = null);
+    bool? On = null, int? Brightness = null, string? Color = null, bool? ExpectedPower = null,
+    int? ExpectedLevel = null, string? ExpectedColor = null);
 internal sealed record LightingResult(int Matched, int Online, int Eligible, int Changed);
 
 internal sealed class LightingRepository
 {
-    private const string TypeSql = """
+    internal const string TypeSql = """
         LOWER(LTRIM(RTRIM(REPLACE(REPLACE(D.DeviceType, '-', ' '), '_', ' '))))
         """;
     private const string ColorTypes = "('lighting','smart light','light','smart bulb','bulb','rgb light','color light','smart lighting')";
-    private const string LightTypes = "('lighting','smart light','light','smart bulb','bulb','rgb light','color light','smart lighting','white light','dimmer','white bulb')";
+    internal const string LightTypes = "('lighting','smart light','light','smart bulb','bulb','rgb light','color light','smart lighting','white light','dimmer','white bulb')";
+    internal const string SavedLevelSql = "COALESCE(S.Brightness, NULLIF(F.Brightness, 0), 75)";
+
+    internal static bool IsLightingType(string type) =>
+        LightTypes.Contains($"'{type.Replace('-', ' ').Replace('_', ' ').Trim().ToLowerInvariant()}'",
+            StringComparison.Ordinal) && !type.Contains('\'');
     private const string StoredColor = """
         CASE WHEN UPPER(COALESCE(S.LightColor,F.LightColor)) COLLATE Latin1_General_100_BIN2
             LIKE '#[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]'
@@ -44,7 +51,7 @@ internal sealed class LightingRepository
         await connection.OpenAsync(token).ConfigureAwait(false);
         using var command = new SqlCommand($"""
             SELECT D.DeviceID, R.RoomID, R.RoomName, R.RoomType, D.DeviceName, D.IsOn, D.IsOnline,
-                   COALESCE(S.Brightness, NULLIF(F.Brightness, 0), 75),
+                   {SavedLevelSql},
                    {StoredColor},
                    CAST(COALESCE(S.IsFavorite, F.IsFavorite, 0) AS bit),
                    CAST(CASE WHEN {TypeSql} IN {ColorTypes} THEN 1 ELSE 0 END AS bit)
@@ -52,8 +59,7 @@ internal sealed class LightingRepository
             ORDER BY R.RoomName, R.RoomID, D.DeviceName, D.DeviceID;
             SELECT TOP (160) H.RoomID, H.Brightness, H.RecordedAt
             FROM dbo.LightingHistory H JOIN dbo.Rooms R ON R.RoomID=H.RoomID
-            WHERE R.UserID=@UserID AND (H.ActionType IS NULL OR
-                  H.ActionType IN ('Power','RoomPower','AllPower','Brightness','Settings','Night','Relax'))
+            WHERE R.UserID=@UserID AND (H.ActionType IS NULL OR H.ActionType='RoomBrightness')
             ORDER BY H.RecordedAt DESC, H.HistoryID DESC;
             SELECT RoomID, RoomName FROM dbo.Rooms WHERE UserID=@UserID ORDER BY RoomName, RoomID;
             """, connection);
@@ -89,6 +95,7 @@ internal sealed class LightingRepository
             JOIN dbo.Rooms R ON R.RoomID=H.RoomID
             LEFT JOIN dbo.Devices D ON D.DeviceID=H.DeviceID AND D.RoomID=H.RoomID
             WHERE R.UserID=@UserID AND (@RoomID IS NULL OR H.RoomID=@RoomID)
+              AND (H.ActionType IS NULL OR H.ActionType<>'RoomBrightness')
             ORDER BY H.RecordedAt DESC, H.HistoryID DESC;
             """, Parameter("@UserID", SqlDbType.Int, userId), Parameter("@RoomID", SqlDbType.Int, roomId));
     }
@@ -96,15 +103,29 @@ internal sealed class LightingRepository
     internal async Task<LightingResult> ChangeAsync(int userId, LightingChange change, CancellationToken token)
     {
         ValidateUser(userId);
-        if (change.DeviceId is <= 0 || change.RoomId is <= 0 || change.Brightness is < 0 or > 100 ||
-            (change.Color is { } color && !IsHexColor(color)))
+        using var connection = DatabaseConnection.GetConnection();
+        await connection.OpenAsync(token).ConfigureAwait(false);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
+            IsolationLevel.Serializable, token).ConfigureAwait(false);
+        var result = await ChangeAsync(connection, transaction, userId, change, token).ConfigureAwait(false);
+        ValidateUser(userId);
+        token.ThrowIfCancellationRequested();
+        await transaction.CommitAsync(token).ConfigureAwait(false);
+        return result;
+    }
+
+    internal static async Task<LightingResult> ChangeAsync(SqlConnection connection, SqlTransaction transaction,
+        int userId, LightingChange change, CancellationToken token, IReadOnlyCollection<int>? deviceIds = null)
+    {
+        ValidateUser(userId);
+        if (!Enum.IsDefined(change.Action) || change.DeviceId is <= 0 || change.RoomId is <= 0 ||
+            change.Brightness is < 0 or > 100 || change.ExpectedLevel is < 1 or > 100 ||
+            (change.Color is { } color && !IsHexColor(color)) ||
+            (change.ExpectedColor is { } expectedColor && !IsHexColor(expectedColor)))
             throw new ArgumentException("The lighting selection or value is invalid.");
 
         string action = change.Action == LightingAction.Power && change.DeviceId is null
             ? change.RoomId.HasValue ? "RoomPower" : "AllPower" : change.Action.ToString();
-        using var connection = DatabaseConnection.GetConnection();
-        await connection.OpenAsync(token).ConfigureAwait(false);
-        using var transaction = connection.BeginTransaction(IsolationLevel.Serializable);
         using var command = new SqlCommand($"""
             SET NOCOUNT ON;
             SET XACT_ABORT ON;
@@ -116,25 +137,29 @@ internal sealed class LightingRepository
             (Id int PRIMARY KEY, RoomId int, IsOn bit, Online bit, Level int, Color char(7), Favorite bit, SupportsColor bit);
             INSERT @Current
             SELECT D.DeviceID, R.RoomID, D.IsOn, D.IsOnline,
-                   COALESCE(S.Brightness, NULLIF(F.Brightness,0),75),
+                   {SavedLevelSql},
                    {StoredColor},
                    COALESCE(S.IsFavorite,F.IsFavorite,0),
                    CASE WHEN {TypeSql} IN {ColorTypes} THEN 1 ELSE 0 END
-            {Owned}
+            {Owned.Replace("FROM dbo.Devices D", "FROM dbo.Devices D WITH (UPDLOCK, HOLDLOCK)")}
               AND (@DeviceID IS NULL OR D.DeviceID=@DeviceID)
-              AND (@RoomID IS NULL OR R.RoomID=@RoomID);
+              AND (@RoomID IS NULL OR R.RoomID=@RoomID)
+              AND (@Devices IS NULL OR D.DeviceID IN (SELECT Id FROM OPENJSON(@Devices) WITH (Id int '$')));
 
             DECLARE @Next TABLE (Id int PRIMARY KEY, IsOn bit, Level int, Color char(7), Favorite bit);
             INSERT @Next
             SELECT Id,
                    CASE WHEN @Action IN ('Night','Relax') THEN 1
+                        WHEN @Action='ToggleAll' THEN IIF(EXISTS (SELECT 1 FROM @Current WHERE Online=1 AND IsOn=1),0,1)
                         WHEN @Brightness IS NOT NULL THEN IIF(@Brightness=0,0,1)
                         ELSE COALESCE(@On,IsOn) END,
                    COALESCE(NULLIF(@Brightness,0),Level),
                    CASE WHEN SupportsColor=1 THEN COALESCE(@Color,Color) ELSE Color END,
                    CASE WHEN @Action='Favorite' THEN 1-Favorite ELSE Favorite END
             FROM @Current WHERE Online=1 AND (@Action NOT IN ('Color','Settings') OR @Color IS NULL OR SupportsColor=1)
-                AND (@ExpectedPower IS NULL OR IsOn=@ExpectedPower);
+                AND (@ExpectedPower IS NULL OR IsOn=@ExpectedPower)
+                AND (@ExpectedLevel IS NULL OR Level=@ExpectedLevel)
+                AND (@ExpectedColor IS NULL OR Color=@ExpectedColor);
 
             DECLARE @Eligible int = (SELECT COUNT(*) FROM @Next);
             DELETE N FROM @Next N JOIN @Current C ON C.Id=N.Id
@@ -150,9 +175,27 @@ internal sealed class LightingRepository
 
             INSERT dbo.LightingHistory(RoomID,DeviceID,Brightness,ActionType,PreviousValue,NewValue)
             SELECT C.RoomId,C.Id,IIF(N.IsOn=1,N.Level,0),@Action,
-                   CONCAT(IIF(C.IsOn=1,'On','Off'),' / ',IIF(C.IsOn=1,C.Level,0),'% / ',C.Color),
-                   CONCAT(IIF(N.IsOn=1,'On','Off'),' / ',IIF(N.IsOn=1,N.Level,0),'% / ',N.Color)
-            FROM @Next N JOIN @Current C ON C.Id=N.Id WHERE @Action<>'Favorite';
+                   CASE WHEN @Action='Favorite' THEN IIF(C.Favorite=1,'Favorite','Unstarred')
+                        ELSE CONCAT(IIF(C.IsOn=1,'On','Off'),' / ',IIF(C.IsOn=1,C.Level,0),'% / ',C.Color) END,
+                   CASE WHEN @Action='Favorite' THEN IIF(N.Favorite=1,'Favorite','Unstarred')
+                        ELSE CONCAT(IIF(N.IsOn=1,'On','Off'),' / ',IIF(N.IsOn=1,N.Level,0),'% / ',N.Color) END
+            FROM @Next N JOIN @Current C ON C.Id=N.Id;
+
+            -- The device audit and room chart have different levels of aggregation.
+            INSERT dbo.LightingHistory(RoomID,Brightness,ActionType)
+            SELECT D.RoomID,
+                   CAST(ROUND(AVG(CAST(CASE WHEN D.IsOn=1 AND D.IsOnline=1 THEN {SavedLevelSql} ELSE 0 END AS decimal(9,2))),0) AS tinyint),
+                   'RoomBrightness'
+            FROM dbo.Devices D
+            JOIN dbo.Rooms R ON R.RoomID=D.RoomID
+            LEFT JOIN dbo.DeviceLightingSettings S ON S.DeviceID=D.DeviceID
+            LEFT JOIN dbo.LightingSettings F ON F.RoomID=D.RoomID
+            WHERE R.UserID=@UserID AND {TypeSql} IN {LightTypes}
+              AND EXISTS (
+                  SELECT 1 FROM @Next N JOIN @Current C ON C.Id=N.Id
+                  WHERE C.RoomId=R.RoomID AND (N.IsOn<>C.IsOn OR (N.IsOn=1 AND N.Level<>C.Level))
+              )
+            GROUP BY D.RoomID;
 
             SELECT (SELECT COUNT(*) FROM @Current),
                    (SELECT COUNT(*) FROM @Current WHERE Online=1), @Eligible,
@@ -164,11 +207,14 @@ internal sealed class LightingRepository
             Text("@Lock", 100, $"SmartHome.Lighting.{userId}"),
             Parameter("@DeviceID", SqlDbType.Int, change.DeviceId),
             Parameter("@RoomID", SqlDbType.Int, change.RoomId),
+            Text("@Devices", -1, deviceIds is null ? null : JsonSerializer.Serialize(deviceIds)),
             Text("@Action", 32, action),
             Parameter("@On", SqlDbType.Bit, change.On),
             Parameter("@Brightness", SqlDbType.Int, change.Brightness),
             Text("@Color", 7, change.Color?.ToUpperInvariant()),
-            Parameter("@ExpectedPower", SqlDbType.Bit, change.ExpectedPower)
+            Parameter("@ExpectedPower", SqlDbType.Bit, change.ExpectedPower),
+            Parameter("@ExpectedLevel", SqlDbType.Int, change.ExpectedLevel),
+            Text("@ExpectedColor", 7, change.ExpectedColor)
         });
         LightingResult result;
         using (var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
@@ -177,7 +223,6 @@ internal sealed class LightingRepository
             result = new(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3));
         }
         ValidateUser(userId);
-        await transaction.CommitAsync(token).ConfigureAwait(false);
         return result;
     }
 

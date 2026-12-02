@@ -71,7 +71,8 @@ namespace WinFormsApp2.UserControls
         {
             brightnessDelay.Stop();
             if (device is { Online: true } item)
-                ChangeRequested?.Invoke(new(LightingAction.Brightness, item.Id, Brightness: trackBrightness.Value));
+                ChangeRequested?.Invoke(new(LightingAction.Brightness, item.Id, Brightness: trackBrightness.Value,
+                    ExpectedPower: item.On, ExpectedLevel: item.Level));
         }
 
         // The room that this card controls (set by the dashboard at runtime)
@@ -243,8 +244,14 @@ namespace WinFormsApp2.UserControls
                 editor.LoadDevice(draft, item.SupportsColor);
                 if (editor.ShowDialog(FindForm()) == DialogResult.OK)
                 {
-                    var color = item.SupportsColor ? $"#{draft.LightColor.R:X2}{draft.LightColor.G:X2}{draft.LightColor.B:X2}" : null;
-                    ChangeRequested?.Invoke(new(LightingAction.Settings, item.Id, Brightness: draft.Brightness, Color: color));
+                    var selectedColor = $"#{draft.LightColor.R:X2}{draft.LightColor.G:X2}{draft.LightColor.B:X2}";
+                    string? color = item.SupportsColor && selectedColor != item.Color ? selectedColor : null;
+                    int? level = draft.Brightness != item.Brightness ? draft.Brightness : null;
+                    if (color is not null || level.HasValue)
+                        ChangeRequested?.Invoke(new(LightingAction.Settings, item.Id, Brightness: level, Color: color,
+                            ExpectedPower: level.HasValue ? item.On : null,
+                            ExpectedLevel: level.HasValue ? item.Level : null,
+                            ExpectedColor: color is null ? null : item.Color));
                 }
                 return;
             }

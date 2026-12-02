@@ -61,15 +61,32 @@ internal static class RoomRepository
 
     internal static void SetPower(int roomId, IEnumerable<int> deviceIds, bool isOn)
     {
-        DatabaseHelper.ExecuteNonQuery("""
+        var selected = deviceIds.Distinct().ToArray();
+        int userId = GetUserId();
+        using var connection = DatabaseConnection.GetConnection();
+        connection.Open();
+        using var transaction = connection.BeginTransaction(IsolationLevel.Serializable);
+        LightingRepository.ChangeAsync(connection, transaction, userId,
+            new(LightingAction.Power, RoomId: roomId, On: isOn), CancellationToken.None, selected)
+            .GetAwaiter().GetResult();
+        using var command = new SqlCommand($"""
             UPDATE D SET IsOn = @IsOn
             FROM dbo.Devices D
             JOIN dbo.Rooms R ON R.RoomID = D.RoomID
             JOIN OPENJSON(@Devices) WITH (DeviceID int '$') Selected ON Selected.DeviceID = D.DeviceID
-            WHERE R.RoomID = @RoomID AND R.UserID = @UserID AND D.IsOnline = 1;
-            """, UserParameter(), IntParameter("@RoomID", roomId),
-            new("@Devices", SqlDbType.NVarChar, -1) { Value = JsonSerializer.Serialize(deviceIds.Distinct()) },
-            new("@IsOn", SqlDbType.Bit) { Value = isOn });
+            WHERE R.RoomID = @RoomID AND R.UserID = @UserID AND D.IsOnline = 1
+              AND {LightingRepository.TypeSql} NOT IN {LightingRepository.LightTypes};
+            """, connection, transaction);
+        command.Parameters.AddRange(new SqlParameter[]
+        {
+            IntParameter("@UserID", userId), IntParameter("@RoomID", roomId),
+            new("@Devices", SqlDbType.NVarChar, -1) { Value = JsonSerializer.Serialize(selected) },
+            new("@IsOn", SqlDbType.Bit) { Value = isOn }
+        });
+        command.ExecuteNonQuery();
+        if (UserSession.UserID != userId)
+            throw new InvalidOperationException("The signed-in account changed.");
+        transaction.Commit();
     }
 
     private const string PreviewSql = """

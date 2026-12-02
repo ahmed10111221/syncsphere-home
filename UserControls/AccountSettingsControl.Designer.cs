@@ -38,6 +38,7 @@
             lblName = new Label();
             lblPersonalTitle = new Label();
             pnlNotificationSettings = new Panel();
+            chk2FA = new CheckBox();
             lblNotificationTitle = new Label();
             chkDeviceNotifications = new CheckBox();
             chkAutomationUpdates = new CheckBox();
@@ -54,7 +55,6 @@
             lblLanguage = new Label();
             lblTheme = new Label();
             lblAppearanceTitle = new Label();
-            chk2FA = new CheckBox();
             pnlPersonalSettings.SuspendLayout();
             pnlNotificationSettings.SuspendLayout();
             pnlSecuritySettings.SuspendLayout();
@@ -161,6 +161,18 @@
             pnlNotificationSettings.Name = "pnlNotificationSettings";
             pnlNotificationSettings.Size = new Size(1025, 170);
             pnlNotificationSettings.TabIndex = 3;
+            // 
+            // chk2FA
+            // 
+            chk2FA.AutoSize = true;
+            chk2FA.BackColor = Color.Transparent;
+            chk2FA.Enabled = false;
+            chk2FA.Location = new Point(859, 125);
+            chk2FA.Name = "chk2FA";
+            chk2FA.Size = new Size(76, 24);
+            chk2FA.TabIndex = 4;
+            chk2FA.Text = "Enable";
+            chk2FA.UseVisualStyleBackColor = false;
             // 
             // lblNotificationTitle
             // 
@@ -322,18 +334,6 @@
             lblAppearanceTitle.Size = new Size(173, 20);
             lblAppearanceTitle.TabIndex = 0;
             lblAppearanceTitle.Text = "Appearance & Preferences";
-            // 
-            // chk2FA
-            // 
-            chk2FA.AutoSize = true;
-            chk2FA.BackColor = Color.Transparent;
-            chk2FA.Enabled = false;
-            chk2FA.Location = new Point(859, 125);
-            chk2FA.Name = "chk2FA";
-            chk2FA.Size = new Size(76, 24);
-            chk2FA.TabIndex = 4;
-            chk2FA.Text = "Enable";
-            chk2FA.UseVisualStyleBackColor = false;
             // 
             // AccountSettingsControl
             // 

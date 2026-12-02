@@ -5428,9 +5428,12 @@ namespace WinFormsApp2.UserControls
             this.cmbTheme.FormattingEnabled = true;
             this.cmbTheme.Location = new System.Drawing.Point(20, 170);
             this.cmbTheme.Size = new System.Drawing.Size(300, 27);
-            this.cmbTheme.Items.AddRange(new object[] {
-            "Dark Purple",
-            "Midnight Blue",
+            this.cmbTheme.Items.AddRange(new object[] {
+
+            "Dark Purple",
+
+            "Midnight Blue",
+
             "Deep Violet"});
             this.cmbTheme.Name = "cmbTheme";
             this.cmbTheme.TabIndex = 5;

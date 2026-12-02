@@ -117,6 +117,11 @@ namespace WinFormsApp2.classes
 
         internal static bool SetPower(DeviceRecord device, bool isOn)
         {
+            if (LightingRepository.IsLightingType(device.Type))
+                return new LightingRepository().ChangeAsync(UserSession.UserID,
+                    new(LightingAction.Power, device.DeviceId, On: isOn, ExpectedPower: device.IsOn),
+                    CancellationToken.None).GetAwaiter().GetResult().Changed == 1;
+
             return DatabaseHelper.ExecuteNonQuery("""
                 UPDATE D SET IsOn = @IsOn
                 FROM dbo.Devices D INNER JOIN dbo.Rooms R ON R.RoomID = D.RoomID

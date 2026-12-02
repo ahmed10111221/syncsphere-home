@@ -1,4 +1,4 @@
-USE SmartHomeDB;
+USE [$(LightingDatabase)];
 GO
 SET XACT_ABORT ON;
 BEGIN TRANSACTION;

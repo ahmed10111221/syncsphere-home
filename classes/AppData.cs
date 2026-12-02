@@ -51,9 +51,12 @@ namespace WinFormsApp2.classes
             IsOn = Brightness > 0;
         }
 
-        // Simple energy formula: every room has a 60 W lamp
+        internal double? EstimatedLightingWatts { get; init; }
+
+        // Legacy preview rooms use a 60 W lamp estimate.
         public double GetWatts()
         {
+            if (EstimatedLightingWatts is double estimate) return estimate;
             if (!IsOn) return 0;
             return 60.0 * Brightness / 100.0;
         }

@@ -1,4 +1,4 @@
-USE SmartHomeDB;
+USE [$(LightingDatabase)];
 GO
 
 IF OBJECT_ID('dbo.LightingHistory', 'U') IS NULL

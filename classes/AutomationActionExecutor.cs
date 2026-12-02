@@ -1,6 +1,7 @@
 ﻿
 using System;
 using System.Data;
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 
 namespace WinFormsApp2.classes
@@ -40,26 +41,14 @@ namespace WinFormsApp2.classes
             {
                 case "turn on lights":
 
-                    return UpdateDeviceState(
-                        connection,
-                        transaction,
-                        userID,
-                        deviceID,
-                        "Lighting",
-                        true
-                    );
+                    return UpdateLighting(connection, transaction, userID,
+                        new(LightingAction.Power, deviceID, On: true));
 
 
                 case "turn off lights":
 
-                    return UpdateDeviceState(
-                        connection,
-                        transaction,
-                        userID,
-                        deviceID,
-                        "Lighting",
-                        false
-                    );
+                    return UpdateLighting(connection, transaction, userID,
+                        new(LightingAction.Power, deviceID, On: false));
 
 
                 case "activate security":
@@ -149,11 +138,11 @@ namespace WinFormsApp2.classes
 
 
                 case "dim lights":
-
-                    return Skipped(
-                        "Brightness control is not " +
-                        "integrated yet."
-                    );
+                    if (!int.TryParse(actionValue?.Trim().TrimEnd('%'), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out int level) || level is < 0 or > 100)
+                        return Skipped("Set a lighting brightness from 0 to 100.");
+                    return UpdateLighting(connection, transaction, userID,
+                        new(LightingAction.Brightness, deviceID, Brightness: level));
 
 
                 case "set temperature":
@@ -193,6 +182,16 @@ namespace WinFormsApp2.classes
         // ==========================================
         // UPDATE DEVICE STATE
         // ==========================================
+
+        private static ExecutionResult UpdateLighting(SqlConnection connection, SqlTransaction transaction,
+            int userId, LightingChange change)
+        {
+            var result = LightingRepository.ChangeAsync(connection, transaction, userId, change,
+                CancellationToken.None).GetAwaiter().GetResult();
+            return result.Changed == 0
+                ? Skipped("No matching online lights require a change.")
+                : new ExecutionResult { Status = "Success", AffectedDevices = result.Changed };
+        }
 
         private static ExecutionResult UpdateDeviceState(
             SqlConnection connection,

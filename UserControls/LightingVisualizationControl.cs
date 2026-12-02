@@ -66,12 +66,13 @@ namespace WinFormsApp2.UserControls
 
         }
 
-        internal void ShowSnapshot(IReadOnlyList<RoomData> rooms, IEnumerable<int[]> history)
+        internal void ShowSnapshot(IReadOnlyList<RoomData> rooms, IReadOnlyList<int> roomIds,
+            IEnumerable<LightingSample> history)
         {
             lightSourcePanel.Rooms = graphPanel.Rooms = rooms;
             if (lightSourcePanel.SelectedIndex >= rooms.Count)
                 lightSourcePanel.SelectedIndex = -1;
-            graphPanel.ShowHistory(history);
+            graphPanel.ShowHistory(roomIds, history);
             lightSourcePanel.Invalidate();
         }
 

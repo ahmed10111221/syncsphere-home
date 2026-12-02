@@ -1,41 +1,22 @@
-USE SmartHomeDB;
+USE [$(LightingDatabase)];
 GO
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
 
-INSERT INTO dbo.LightingSettings
-(
-    RoomID,
-    Brightness,
-    LightColor,
-    IsFavorite,
-    IsAutoOffEnabled,
-    AutoOffMinutes
-)
-SELECT
-    R.RoomID,
-    L.Brightness,
-    '#7B48F6',
-    L.IsFavorite,
-    0,
-    30
+-- Optional initialization. The application also works without room defaults.
+INSERT dbo.LightingSettings (RoomID)
+SELECT R.RoomID
 FROM dbo.Rooms R
-JOIN
-(
-    VALUES
-        ('Living Room', 75, 1),
-        ('Bedroom',     60, 1),
-        ('Kitchen',     80, 1),
-        ('Bathroom',     0, 0)
-) L (RoomName, Brightness, IsFavorite)
-    ON R.RoomName = L.RoomName
-WHERE R.UserID = 1
-AND NOT EXISTS
-(
+WHERE EXISTS (
     SELECT 1
-    FROM dbo.LightingSettings S
+    FROM dbo.Devices D
+    WHERE D.RoomID = R.RoomID AND LOWER(LTRIM(RTRIM(REPLACE(REPLACE(D.DeviceType, '-', ' '), '_', ' '))))
+        IN ('lighting','smart light','light','smart bulb','bulb','rgb light','color light','smart lighting','white light','dimmer','white bulb')
+)
+AND NOT EXISTS (
+    SELECT 1 FROM dbo.LightingSettings S WITH (UPDLOCK, HOLDLOCK)
     WHERE S.RoomID = R.RoomID
 );
 
-SELECT R.RoomName, L.*
-FROM dbo.LightingSettings L
-JOIN dbo.Rooms R
-    ON L.RoomID = R.RoomID;
+COMMIT TRANSACTION;
+GO

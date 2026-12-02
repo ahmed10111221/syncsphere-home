@@ -16,11 +16,8 @@ namespace Smarthome_.net9
             piclight.Cursor = Cursors.Hand;
             lblonn.Cursor = Cursors.Hand;
 
-            piclight.Click += (s, e) =>
-                ToggleQuickDevices("Lighting", "Smart light");
-
-            lblonn.Click += (s, e) =>
-                ToggleQuickDevices("Lighting", "Smart light");
+            piclight.Click += ToggleQuickLighting;
+            lblonn.Click += ToggleQuickLighting;
 
             // Air Conditioning
             picsnow.Cursor = Cursors.Hand;
@@ -47,6 +44,45 @@ namespace Smarthome_.net9
 
             lblmore.Click += (s, e) =>
                 OpenQuickDevicesPage();
+        }
+
+        private bool lightingChangePending;
+
+        private async void ToggleQuickLighting(object? sender, EventArgs e)
+        {
+            int userId = UserSession.UserID;
+            if (userId <= 0 || lightingChangePending)
+                return;
+
+            lightingChangePending = true;
+            try
+            {
+                var result = await new LightingRepository().ChangeAsync(userId,
+                    new(LightingAction.ToggleAll), CancellationToken.None);
+                if (IsDisposed || userId != UserSession.UserID)
+                    return;
+
+                if (result.Online == 0)
+                {
+                    MessageBox.Show("No online lights found.", "Quick Controls",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                LoadDeviceOverview();
+                LoadEnergyUsage();
+            }
+            catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+            {
+                System.Diagnostics.Debug.WriteLine(ex);
+                if (!IsDisposed && userId == UserSession.UserID)
+                    MessageBox.Show("Could not update the lights.", "Quick Controls",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                lightingChangePending = false;
+            }
         }
 
         private void ToggleQuickDevices(
@@ -157,8 +193,7 @@ namespace Smarthome_.net9
                 if (!isOn || !row.Field<bool>("IsOnline"))
                     continue;
 
-                if (type == "lighting" ||
-                    type == "smart light")
+                if (LightingRepository.IsLightingType(type))
                 {
                     lightOn = true;
                 }

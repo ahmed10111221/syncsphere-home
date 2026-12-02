@@ -22,21 +22,30 @@ namespace WinFormsApp2.UserControls
             DoubleBuffered = true;
             devicePicker.Visible = targetLabel.Visible = false;
             devicePicker.AccessibleName = "Light to apply color to";
-            devicePicker.SetBounds(108, 39, 220, 24);
             devicePicker.BackColor = pnlColor.FillColor;
             devicePicker.ForeColor = lblSelectedColorName.ForeColor;
-            targetLabel.Location = new Point(46, 41);
+            targetLabel.Font = devicePicker.Font = lblSubtitle.Font;
+            targetLabel.BackColor = Color.Transparent;
             targetLabel.ForeColor = devicePicker.ForeColor;
             pnlColor.Controls.AddRange([targetLabel, devicePicker]);
+            pnlColor.Layout += (_, _) => LayoutTargetPicker();
+            LayoutTargetPicker();
             devicePicker.SelectedIndexChanged += (_, _) =>
             {
                 if (!updatingTargets) RestoreSelection();
             };
-            gradientBar.ColorPreviewChanged += (_, _) =>
-            {
-                MarkSelected(null);
-                ShowColor(gradientBar.PickedColor, Hex(gradientBar.PickedColor));
-            };
+            gradientBar.ColorPreviewChanged += (_, _) => DisplayColor(gradientBar.PickedColor, moveMarker: false);
+            gradientBar.PickCanceled += (_, _) => RestoreSelection();
+        }
+
+        private void LayoutTargetPicker()
+        {
+            int gap = Math.Max(6, lblSubtitle.Font.Height / 3);
+            int left = lblSubtitle.Left + targetLabel.PreferredWidth + gap;
+            int top = lblSubtitle.Top;
+            devicePicker.SetBounds(left, top, Math.Max(1, gradientBar.Right - left), devicePicker.PreferredHeight);
+            targetLabel.Location = new Point(lblSubtitle.Left, top + Math.Max(0,
+                (devicePicker.Height - targetLabel.PreferredHeight) / 2));
         }
 
         private sealed record Target(int Id, string Label)
@@ -84,10 +93,7 @@ namespace WinFormsApp2.UserControls
             int? id = (devicePicker.SelectedItem as Target)?.Id;
             var selected = targets.FirstOrDefault(item => item.Id == id);
             var color = selected is null ? AppColors.PrimaryPurple : ColorTranslator.FromHtml(selected.Color);
-            var swatch = selected is null ? null :
-                GetSwatches().FirstOrDefault(item => item.SwatchColor.ToArgb() == color.ToArgb());
-            MarkSelected(swatch);
-            ShowColor(color, swatch?.Tag?.ToString() ?? selected?.Color ?? "No color lights");
+            DisplayColor(color, moveMarker: true, hasTarget: selected is not null);
         }
 
         private ColorSwatchButton[] GetSwatches()
@@ -102,24 +108,20 @@ namespace WinFormsApp2.UserControls
         private void Swatch_Click(object sender, EventArgs e)
         {
             ColorSwatchButton clicked = (ColorSwatchButton)sender;
-            MarkSelected(clicked);
-            SelectColor(clicked.SwatchColor, clicked.Tag.ToString());
+            SelectColor(clicked.SwatchColor);
         }
 
         // The user clicked somewhere on the rainbow bar
         private void gradientBar_ColorPicked(object sender, EventArgs e)
         {
-            MarkSelected(null);
-            SelectColor(gradientBar.PickedColor, "Custom");
+            SelectColor(gradientBar.PickedColor, moveMarker: false);
         }
 
         private void btnCustomColor_Click(object sender, EventArgs e)
         {
-            if (colorDialog.ShowDialog() == DialogResult.OK)
-            {
-                MarkSelected(null);
-                SelectColor(colorDialog.Color, "Custom");
-            }
+            colorDialog.Color = pnlSelectedColor.FillColor;
+            if (colorDialog.ShowDialog(FindForm()) == DialogResult.OK)
+                SelectColor(colorDialog.Color);
         }
 
         private void MarkSelected(ColorSwatchButton? selected)
@@ -131,20 +133,29 @@ namespace WinFormsApp2.UserControls
             }
         }
 
-        private void SelectColor(Color color, string colorName)
+        private void SelectColor(Color color, bool moveMarker = true)
         {
-            ShowColor(color, colorName);
+            DisplayColor(color, moveMarker);
             if (ChangeRequested is { } change)
             {
-                if (devicePicker.SelectedItem is Target target)
-                    change(new(LightingAction.Color, DeviceId: target.Id, Color: Hex(color)));
+                string hex = Hex(color);
+                if (devicePicker.SelectedItem is Target target &&
+                    targets.Any(item => item.Id == target.Id && item.Color != hex))
+                    change(new(LightingAction.Color, DeviceId: target.Id, Color: hex));
             }
             else
                 AppData.SetColorForAllRooms(color);
         }
 
-        internal void ShowColor(Color color, string colorName)
+        private void DisplayColor(Color color, bool moveMarker, bool hasTarget = true)
         {
+            if (moveMarker)
+                gradientBar.ShowColor(color);
+            var swatch = hasTarget
+                ? GetSwatches().FirstOrDefault(item => item.SwatchColor.ToArgb() == color.ToArgb())
+                : null;
+            MarkSelected(swatch);
+            string colorName = hasTarget ? swatch?.Tag?.ToString() ?? Hex(color) : "No color lights";
             if (pnlSelectedColor.FillColor.ToArgb() != color.ToArgb())
             {
                 pnlSelectedColor.FillColor = color;

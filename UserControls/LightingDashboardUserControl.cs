@@ -17,7 +17,15 @@ public partial class LightingDashboardUserControl : UserControl
     private readonly Button roomOn = new() { Text = "Room lights on" };
     private readonly Button roomOff = new() { Text = "Room lights off" };
     private readonly Button activity = new() { Text = "Activity" };
-    private readonly Label status = new() { AutoEllipsis = true, Height = 26 };
+    private readonly Label status = new()
+    {
+        AutoEllipsis = true,
+        BackColor = AppColors.CardBackground,
+        ForeColor = AppColors.PrimaryText,
+        Padding = new Padding(10, 0, 10, 0),
+        TextAlign = ContentAlignment.MiddleLeft,
+        Visible = false
+    };
     private readonly FlowLayoutPanel toolbar = new BufferedToolbar();
     private LightingSnapshot snapshot = new([], [], []);
     private Task? pendingRefresh;
@@ -364,21 +372,18 @@ public partial class LightingDashboardUserControl : UserControl
         var rooms = groups.Select(group =>
         {
             var sample = group.First();
-            return new RoomData(sample.Room, "", (int)Math.Round(group.Average(item => item.Brightness)),
-                group.Any(item => item.On), false) { LightColor = ColorTranslator.FromHtml(sample.Color) };
-        }).ToArray();
-        var indexes = groups.Select((group, index) => (group.Key, index)).ToDictionary(item => item.Key, item => item.index);
-        var levels = new int[rooms.Length];
-        var history = new List<int[]>();
-        foreach (var sample in snapshot.History.AsEnumerable().Reverse())
-        {
-            if (indexes.TryGetValue(sample.RoomId, out int index))
+            return new RoomData(sample.Room, "", (int)Math.Round(group.Average(item => item.Online ? item.Brightness : 0),
+                    MidpointRounding.AwayFromZero), group.Any(item => item.Online && item.On), false)
             {
-                levels[index] = sample.Brightness;
-                history.Add((int[])levels.Clone());
-            }
-        }
-        visualizationPanel.ShowSnapshot(rooms, history);
+                LightColor = ColorTranslator.FromHtml(sample.Color),
+                EstimatedLightingWatts = (double)group.Where(item => item.Online)
+                    .Sum(item => EnergyConsumptionSimulator.GetLightingWatts(item.Brightness))
+            };
+        }).ToArray();
+        var roomIds = groups.Select(group => group.Key).ToArray();
+        var visibleRooms = roomIds.ToHashSet();
+        visualizationPanel.ShowSnapshot(rooms, roomIds,
+            snapshot.History.AsEnumerable().Reverse().Where(sample => visibleRooms.Contains(sample.RoomId)));
     }
 
     private Image RoomImage(string roomType) => (roomType.Trim().ToLowerInvariant() switch
@@ -432,7 +437,7 @@ public partial class LightingDashboardUserControl : UserControl
                 pnlConnected.Location = new Point(1104, 27);
             }
             toolbar.SetBounds(27, headerBottom, available, available < 640 ? 76 : 40);
-            status.SetBounds(27, toolbar.Bottom, available, 26);
+            status.SetBounds(27, toolbar.Bottom + 4, available, Math.Max(30, status.Font.Height + 10));
             int y = status.Bottom + 8;
             int columns = Math.Clamp((available + 20) / 324, 1, 4);
             for (int i = 0; i < visibleCards.Count; i++)
@@ -463,6 +468,7 @@ public partial class LightingDashboardUserControl : UserControl
     {
         if (status.Text != value)
             status.Text = value;
+        status.Visible = value.Length != 0;
     }
 
     private void UpdateClock()

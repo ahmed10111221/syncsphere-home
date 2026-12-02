@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using System.ComponentModel;
+using System.Numerics;
 
 namespace WinFormsApp2.Controls
 {
@@ -26,22 +27,18 @@ namespace WinFormsApp2.Controls
 
         public event EventHandler ColorPicked;
         internal event EventHandler? ColorPreviewChanged;
+        internal event EventHandler? PickCanceled;
 
         public Color PickedColor { get; private set; } = Color.FromArgb(124, 58, 237);
 
-        // Position of the white marker (0 = left, 1 = right)
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
-
-        // Position of the white marker (0 = left, 1 = right)
         public float MarkerPosition
         {
             get { return markerPosition; }
             set
             {
                 float next = Math.Clamp(value, 0f, 1f);
-                if (markerPosition == next) return;
-                markerPosition = next;
-                Invalidate();
+                SetMarker(next, GetColorAt(next));
             }
         }
 
@@ -70,9 +67,40 @@ namespace WinFormsApp2.Controls
             Color a = colors[index];
             Color b = colors[index + 1];
             return Color.FromArgb(
-                (int)(a.R + (b.R - a.R) * t),
-                (int)(a.G + (b.G - a.G) * t),
-                (int)(a.B + (b.B - a.B) * t));
+                (int)MathF.Round(a.R + (b.R - a.R) * t),
+                (int)MathF.Round(a.G + (b.G - a.G) * t),
+                (int)MathF.Round(a.B + (b.B - a.B) * t));
+        }
+
+        // Restore the actual color on the thumb at the closest point on the gradient.
+        // Programmatic changes neither preview nor commit a user selection.
+        internal void ShowColor(Color color)
+        {
+            float position = 0f;
+            float bestDistance = float.MaxValue;
+            var target = new Vector3(color.R, color.G, color.B);
+            for (int i = 0; i < colors.Length - 1; i++)
+            {
+                var start = new Vector3(colors[i].R, colors[i].G, colors[i].B);
+                var end = new Vector3(colors[i + 1].R, colors[i + 1].G, colors[i + 1].B);
+                var segment = end - start;
+                float offset = Math.Clamp(Vector3.Dot(target - start, segment) / segment.LengthSquared(), 0f, 1f);
+                float distance = Vector3.DistanceSquared(target, start + segment * offset);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    position = (i + offset) / (colors.Length - 1);
+                }
+            }
+            SetMarker(position, color);
+        }
+
+        private void SetMarker(float position, Color color)
+        {
+            if (markerPosition == position && PickedColor.ToArgb() == color.ToArgb()) return;
+            markerPosition = position;
+            PickedColor = color;
+            Invalidate();
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -104,14 +132,24 @@ namespace WinFormsApp2.Controls
 
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
-            if (!Capture) picking = false;
+            if (!Capture && picking)
+            {
+                picking = false;
+                PickCanceled?.Invoke(this, EventArgs.Empty);
+            }
             base.OnMouseCaptureChanged(e);
         }
 
         private void PreviewAt(int x)
         {
-            MarkerPosition = (float)(x - Height / 2) / Math.Max(1, Width - Height);
-            PickedColor = GetColorAt(markerPosition);
+            int span = Math.Max(1, Width - Height);
+            float position = Math.Clamp((float)(x - Height / 2) / span, 0f, 1f);
+            float stop = MathF.Round(position * (colors.Length - 1)) / (colors.Length - 1);
+            if (Math.Abs(position - stop) * span <= 2f)
+                position = stop;
+            var color = GetColorAt(position);
+            if (position == markerPosition && color.ToArgb() == PickedColor.ToArgb()) return;
+            SetMarker(position, color);
             ColorPreviewChanged?.Invoke(this, EventArgs.Empty);
         }
 
@@ -137,7 +175,7 @@ namespace WinFormsApp2.Controls
             // White marker circle
             int x = bar.Left + (int)(bar.Width * markerPosition);
             int size = Height - 2;
-            using (SolidBrush fill = new SolidBrush(GetColorAt(markerPosition)))
+            using (SolidBrush fill = new SolidBrush(PickedColor))
             using (Pen ring = new Pen(Color.White, 2.5f))
             {
                 g.FillEllipse(fill, x - size / 2, 1, size - 1, size - 1);

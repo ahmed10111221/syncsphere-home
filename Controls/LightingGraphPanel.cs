@@ -17,7 +17,8 @@ namespace WinFormsApp2.Controls
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         internal IReadOnlyList<RoomData> Rooms { get; set; } = Array.Empty<RoomData>();
 
-        private readonly List<int[]> brightnessHistory = new List<int[]>();
+        private readonly List<LightingSample> brightnessHistory = new();
+        private IReadOnlyList<int> roomIds = Array.Empty<int>();
         private const int MaxHistoryPoints = 40;
 
         private int highlightedRoom = -1;
@@ -46,8 +47,9 @@ namespace WinFormsApp2.Controls
             set { highlightedRoom = value; Invalidate(); }
         }
 
-        internal void ShowHistory(IEnumerable<int[]> samples)
+        internal void ShowHistory(IReadOnlyList<int> ids, IEnumerable<LightingSample> samples)
         {
+            roomIds = ids;
             brightnessHistory.Clear();
             brightnessHistory.AddRange(samples.TakeLast(MaxHistoryPoints));
             if (HighlightedRoom >= Rooms.Count)
@@ -114,7 +116,7 @@ namespace WinFormsApp2.Controls
                 }
             }
 
-            if (brightnessHistory.Count < 2) 
+            if (brightnessHistory.Count == 0)
             {
                 using (Font msgFont = new Font("Segoe UI", 9f))
                 using (SolidBrush msgBrush = new SolidBrush(AppColors.SecondaryText))
@@ -127,7 +129,8 @@ namespace WinFormsApp2.Controls
             }
 
             int roomCount = Rooms.Count;
-            float stepX = (float)graphRect.Width / (brightnessHistory.Count - 1);
+            var first = brightnessHistory[0].Time;
+            double duration = Math.Max(1, (brightnessHistory[^1].Time - first).TotalMilliseconds);
 
             for (int r = 0; r < roomCount; r++)
             {
@@ -139,26 +142,19 @@ namespace WinFormsApp2.Controls
                 using (Pen linePen = new Pen(Color.FromArgb(alpha, lineColor), 2.5f))
                 {
                     linePen.LineJoin = LineJoin.Round;
-                    PointF[] points = new PointF[brightnessHistory.Count];
-                    for (int p = 0; p < brightnessHistory.Count; p++)
-                    {
-                        int val = (r < brightnessHistory[p].Length) ? brightnessHistory[p][r] : 0;
-                        float px = graphRect.Left + p * stepX;
-                        float py = graphRect.Bottom - (val / 100f) * graphRect.Height;
-                        points[p] = new PointF(px, py);
-                    }
+                    PointF[] points = brightnessHistory.Where(sample => sample.RoomId == roomIds[r])
+                        .Select(sample => new PointF(
+                            graphRect.Left + (float)((sample.Time - first).TotalMilliseconds / duration) * graphRect.Width,
+                            graphRect.Bottom - (sample.Brightness / 100f) * graphRect.Height))
+                        .ToArray();
                     if (points.Length >= 2)
                     {
                         g.DrawLines(linePen, points);
                     }
 
+                    using var dotBrush = new SolidBrush(lineColor);
                     foreach (PointF pt in points)
-                    {
-                        using (SolidBrush dotBrush = new SolidBrush(lineColor))
-                        {
-                            g.FillEllipse(dotBrush, pt.X - 3, pt.Y - 3, 6, 6);
-                        }
-                    }
+                        g.FillEllipse(dotBrush, pt.X - 3, pt.Y - 3, 6, 6);
                 }
             }
 

@@ -116,10 +116,14 @@ internal sealed class EnergyConsumptionSimulator(int userId)
         command.Parameters.Clear();
         command.Parameters.Add("@UserID", SqlDbType.Int).Value = userId;
         command.Parameters.Add(new SqlParameter("@ReadingTime", SqlDbType.DateTime2) { Scale = 7, Value = readingTime });
-        command.CommandText = """
-            SELECT D.DeviceID, D.DeviceType
+        command.CommandText = $"""
+            SELECT D.DeviceID, D.DeviceType,
+                   CASE WHEN {LightingRepository.TypeSql} IN {LightingRepository.LightTypes}
+                        THEN {LightingRepository.SavedLevelSql} ELSE 100 END
             FROM dbo.Devices D WITH (UPDLOCK)
             INNER JOIN dbo.Rooms R WITH (HOLDLOCK) ON R.RoomID = D.RoomID
+            LEFT JOIN dbo.DeviceLightingSettings S ON S.DeviceID=D.DeviceID
+            LEFT JOIN dbo.LightingSettings F ON F.RoomID=D.RoomID
             WHERE R.UserID = @UserID AND D.IsOn = 1 AND D.IsOnline = 1
               AND NOT EXISTS (
                   SELECT 1 FROM dbo.EnergyReadings E
@@ -134,8 +138,10 @@ internal sealed class EnergyConsumptionSimulator(int userId)
             while (await reader.ReadAsync(token).ConfigureAwait(false))
             {
                 int deviceId = reader.GetInt32(0);
-                decimal exact = EstimateWatts(reader.GetString(1)) * elapsed.Ticks
-                    / (1000m * TimeSpan.TicksPerHour);
+                string type = reader.GetString(1);
+                decimal watts = LightingRepository.IsLightingType(type)
+                    ? GetLightingWatts(reader.GetInt32(2)) : EstimateWatts(type);
+                decimal exact = watts * elapsed.Ticks / (1000m * TimeSpan.TicksPerHour);
                 exact += remainders.GetValueOrDefault(deviceId);
                 decimal stored = Math.Max(0, decimal.Round(exact, 4, MidpointRounding.AwayFromZero));
                 readings.Add(new Reading(deviceId, stored));
@@ -180,6 +186,8 @@ internal sealed class EnergyConsumptionSimulator(int userId)
             ? local.DateTime.AddTicks((long)local.Offset.TotalMinutes + 1441)
             : local.DateTime;
     }
+
+    internal static decimal GetLightingWatts(int brightness) => 9m * brightness / 100m;
 
     // Typical running watts, not measured usage. Generic types use a modest smart-device estimate.
     internal static int EstimateWatts(string deviceType) => string.Join(" ", deviceType.Trim().ToUpperInvariant()
