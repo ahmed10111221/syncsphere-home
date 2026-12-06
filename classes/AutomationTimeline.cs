@@ -6,6 +6,8 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Data.SqlClient;
 
@@ -37,6 +39,8 @@ namespace WinFormsApp2.classes
         // FIELDS
         // ==========================================
 
+        private readonly object schedulesLock = new();
+
         private readonly List<ScheduleItem> schedules =
             new List<ScheduleItem>();
 
@@ -56,6 +60,8 @@ namespace WinFormsApp2.classes
 
         private readonly List<(RectangleF Bounds, string Text)>
             hitAreas = new();
+
+        private CancellationTokenSource? loadCts;
 
         private float drawingScale = 1;
 
@@ -93,11 +99,11 @@ namespace WinFormsApp2.classes
                 Interval = 30000
             };
 
-            clock.Tick += (_, _) =>
+            clock.Tick += async (_, _) =>
             {
                 if (loadedDate != DateTime.Today)
                 {
-                    LoadSchedules();
+                    await LoadSchedulesAsync();
                 }
                 else
                 {
@@ -107,38 +113,15 @@ namespace WinFormsApp2.classes
 
             clock.Start();
 
-            LoadSchedules();
+            _ = LoadSchedulesAsync();
         }
 
 
         // ==========================================
-        // LOAD SCHEDULES FROM DATABASE
+        // LOAD SCHEDULES FROM DATABASE (SYNC & ASYNC)
         // ==========================================
 
-        public void LoadSchedules()
-        {
-            schedules.Clear();
-
-            loadError = "";
-
-            loadedDate = DateTime.Today;
-
-            if (!UserSession.IsLoggedIn)
-            {
-                Invalidate();
-
-                return;
-            }
-
-            try
-            {
-                DateTime today = DateTime.Today;
-
-                int dayOfWeek = (int)today.DayOfWeek;
-
-                DataTable dt =
-                    DatabaseHelper.ExecuteQuery(
-                        @"
+        private const string TodaySchedulesSql = @"
                         SELECT
                             S.ScheduleID,
                             R.RoutineName,
@@ -207,84 +190,117 @@ namespace WinFormsApp2.classes
 
                         ORDER BY
                             S.StartTime,
-                            S.ScheduleID;
-                        ",
+                            S.ScheduleID;";
 
-                        new SqlParameter(
-                            "@UserID",
-                            SqlDbType.Int
-                        )
-                        {
-                            Value = UserSession.UserID
-                        },
+        public void LoadSchedules()
+        {
+            _ = LoadSchedulesAsync();
+        }
 
-                        new SqlParameter(
-                            "@Today",
-                            SqlDbType.Date
-                        )
-                        {
-                            Value = today
-                        },
+        public async Task LoadSchedulesAsync(CancellationToken externalToken = default)
+        {
+            if (IsDisposed || Disposing)
+                return;
 
-                        new SqlParameter(
-                            "@DayOfWeek",
-                            SqlDbType.TinyInt
-                        )
-                        {
-                            Value = dayOfWeek
-                        }
-                    );
+            loadCts?.Cancel();
+            loadCts?.Dispose();
+            loadCts = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
+            CancellationToken token = loadCts.Token;
 
+            DateTime today = DateTime.Today;
+            loadedDate = today;
+
+            if (!UserSession.IsLoggedIn)
+            {
+                lock (schedulesLock)
+                {
+                    schedules.Clear();
+                    loadError = "";
+                }
+
+                SafeInvalidate();
+                return;
+            }
+
+            try
+            {
+                int userId = UserSession.UserID;
+                int dayOfWeek = (int)today.DayOfWeek;
+
+                using DataTable dt = await DatabaseHelper.ExecuteQueryAsync(
+                    TodaySchedulesSql,
+                    token,
+                    new SqlParameter("@UserID", SqlDbType.Int) { Value = userId },
+                    new SqlParameter("@Today", SqlDbType.Date) { Value = today },
+                    new SqlParameter("@DayOfWeek", SqlDbType.TinyInt) { Value = dayOfWeek }).ConfigureAwait(false);
+
+                var loaded = new List<ScheduleItem>(dt.Rows.Count);
                 foreach (DataRow row in dt.Rows)
                 {
-                    int scheduleID =
-                        Convert.ToInt32(
-                            row["ScheduleID"]
-                        );
+                    token.ThrowIfCancellationRequested();
 
-                    ScheduleItem item =
-                        new ScheduleItem
-                        {
-                            ScheduleID = scheduleID,
-
-                            Name =
-                                row["RoutineName"]
-                                    .ToString() ?? "",
-
-                            StartTime =
-                                (TimeSpan)row["StartTime"],
-
-                            EndTime =
-                                row["EndTime"] == DBNull.Value
-                                    ? null
-                                    : (TimeSpan)row["EndTime"],
-
-                            IsEnabled =
-                                Convert.ToBoolean(
-                                    row["IsEnabled"]
-                                ),
-
-                            Color =
-                                scheduleColors[
-                                    scheduleID %
-                                    scheduleColors.Length
-                                ]
-                        };
-
-                    schedules.Add(item);
+                    int scheduleID = Convert.ToInt32(row["ScheduleID"]);
+                    loaded.Add(new ScheduleItem
+                    {
+                        ScheduleID = scheduleID,
+                        Name = row["RoutineName"].ToString() ?? "",
+                        StartTime = (TimeSpan)row["StartTime"],
+                        EndTime = row["EndTime"] == DBNull.Value ? null : (TimeSpan)row["EndTime"],
+                        IsEnabled = Convert.ToBoolean(row["IsEnabled"]),
+                        Color = scheduleColors[scheduleID % scheduleColors.Length]
+                    });
                 }
+
+                lock (schedulesLock)
+                {
+                    schedules.Clear();
+                    schedules.AddRange(loaded);
+                    loadError = "";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch (Exception ex)
             {
-                loadError =
-                    "Unable to load schedules.";
+                lock (schedulesLock)
+                {
+                    schedules.Clear();
+                    loadError = "Unable to load schedules.";
+                }
 
-                System.Diagnostics.Debug.WriteLine(
-                    ex.ToString()
-                );
+                System.Diagnostics.Debug.WriteLine(ex.ToString());
             }
 
-            Invalidate();
+            SafeInvalidate();
+        }
+
+        private void SafeInvalidate()
+        {
+            if (IsDisposed || Disposing)
+                return;
+
+            if (InvokeRequired)
+            {
+                if (!IsHandleCreated)
+                    return;
+
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed && !Disposing)
+                            Invalidate();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }
+            else
+            {
+                Invalidate();
+            }
         }
 
 
@@ -419,6 +435,14 @@ namespace WinFormsApp2.classes
             // DRAW REAL SCHEDULES
             // ======================================
 
+            ScheduleItem[] scheduleSnapshot;
+            string currentLoadError;
+            lock (schedulesLock)
+            {
+                scheduleSnapshot = schedules.ToArray();
+                currentLoadError = loadError;
+            }
+
             List<List<(double Start, double End)>>
                 lanes = new();
 
@@ -427,7 +451,7 @@ namespace WinFormsApp2.classes
                   double End,
                   int Lane)> segments = new();
 
-            foreach (ScheduleItem item in schedules)
+            foreach (ScheduleItem item in scheduleSnapshot)
             {
                 double start =
                     item.StartTime.TotalHours;
@@ -574,12 +598,12 @@ namespace WinFormsApp2.classes
             // EMPTY STATE
             // ======================================
 
-            if (schedules.Count == 0)
+            if (scheduleSnapshot.Length == 0)
             {
                 string message =
-                    string.IsNullOrEmpty(loadError)
+                    string.IsNullOrEmpty(currentLoadError)
                         ? "No schedules for today"
-                        : loadError;
+                        : currentLoadError;
 
                 graphics.DrawString(
                     message,
@@ -766,12 +790,12 @@ namespace WinFormsApp2.classes
 
             int visibleItems =
                 Math.Min(
-                    schedules.Count,
+                    scheduleSnapshot.Length,
                     maximumVisibleItems
                 );
 
             bool hasMore =
-                schedules.Count > maximumVisibleItems;
+                scheduleSnapshot.Length > maximumVisibleItems;
 
             if (hasMore)
                 visibleItems--;
@@ -794,7 +818,7 @@ namespace WinFormsApp2.classes
                  i++)
             {
                 ScheduleItem item =
-                    schedules[i];
+                    scheduleSnapshot[i];
 
                 float x =
                     8 + i % columns * columnWidth;
@@ -865,7 +889,7 @@ namespace WinFormsApp2.classes
 
                 graphics.DrawString(
                     "+" +
-                    (schedules.Count - visibleItems) +
+                    (scheduleSnapshot.Length - visibleItems) +
                     " more",
 
                     labelFont,
@@ -963,6 +987,15 @@ namespace WinFormsApp2.classes
         {
             if (disposing)
             {
+                try
+                {
+                    loadCts?.Cancel();
+                }
+                catch (ObjectDisposedException) { }
+
+                loadCts?.Dispose();
+                loadCts = null;
+
                 clock.Stop();
 
                 clock.Dispose();

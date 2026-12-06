@@ -5,6 +5,8 @@ using System.Data;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Data.SqlClient;
 using WinFormsApp2.classes;
@@ -37,6 +39,11 @@ namespace Smarthome_.net9
             ApplyRoundedCorners(pnlsecurity);
             ApplyRoundedCorners(piclivingroom);
 
+            if (System.ComponentModel.LicenseManager.UsageMode != System.ComponentModel.LicenseUsageMode.Designtime)
+            {
+                InitializeAsyncMonitorCard();
+            }
+
             lblcomfortable.Text = "Demo";
 
             lblsecure.Text = "Not monitored";
@@ -59,17 +66,22 @@ namespace Smarthome_.net9
 
             Disposed += (s, e) =>
             {
-                dashboardDevices.Dispose();
+                CancelActiveDashboardRefresh();
+                lock (dashboardStateLock)
+                {
+                    dashboardDisposed = true;
+                    dashboardDevices.Dispose();
+                }
                 deviceTextFont.Dispose();
                 deviceBoldFont.Dispose();
             };
         }
 
         // ==========================================
-        // DASHBOARD LOAD
+        // DASHBOARD LOAD (ASYNC)
         // ==========================================
 
-        private void dashboard_Load(
+        private async void dashboard_Load(
             object sender, EventArgs e)
         {
             if (System.ComponentModel.LicenseManager.UsageMode == System.ComponentModel.LicenseUsageMode.Designtime)
@@ -77,16 +89,14 @@ namespace Smarthome_.net9
             if (!UserSession.IsLoggedIn)
                 return;
 
-            LoadDashboard();
+            AttachDashboardAutomationObserver();
             InitializeDashboardRefresh();
+            await RefreshDashboardAsync(includeClimateAndSecurity: true, isBackgroundTick: false);
         }
 
         private void LoadDashboard()
         {
-            LoadDeviceOverview();
-            LoadEnergyUsage();
-            LoadSecurityStatus();
-            LoadIndoorClimate();
+            _ = RefreshDashboardAsync(includeClimateAndSecurity: true, isBackgroundTick: false);
         }
 
         private readonly Font deviceTextFont = new("Segoe UI", 9);
@@ -95,18 +105,25 @@ namespace Smarthome_.net9
         internal void RefreshSimulatedEnergy() => RefreshDashboard(includeClimateAndSecurity: false);
 
         // ==========================================
-        // LOAD DEVICES FROM DATABASE
+        // LOAD DEVICES FROM DATABASE (ASYNC)
         // ==========================================
 
         private void LoadDeviceOverview()
         {
-            if (!UserSession.IsLoggedIn)
+            _ = LoadDeviceOverviewAsync(silentOnError: false, CancellationToken.None);
+        }
+
+        private async Task LoadDeviceOverviewAsync(bool silentOnError, CancellationToken cancellationToken)
+        {
+            if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
                 return;
 
             try
             {
+                int userId = UserSession.UserID;
+
                 using DataTable dt =
-                    DatabaseHelper.ExecuteQuery(
+                    await DatabaseHelper.ExecuteQueryAsync(
 
                     @"SELECT
                         D.DeviceID,
@@ -155,47 +172,75 @@ namespace Smarthome_.net9
                           R.RoomName
 
                       ORDER BY D.DeviceID",
+                    cancellationToken,
+                    new SqlParameter("@UserID", userId)
+                ).ConfigureAwait(false);
 
-                    new SqlParameter(
-                        "@UserID",
-                        UserSession.UserID
-                    )
-                );
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                    return;
 
-                // Store devices for instant searching.
+                int totalCount = dt.Rows.Count;
+                int activeCount = dt.AsEnumerable().Count(r =>
+                    Convert.ToBoolean(r["IsOnline"]) && Convert.ToBoolean(r["IsOn"]));
 
-                dashboardDevices.Reset();
-                dashboardDevices.Merge(dt);
+                // Protect shared dashboard device table & counts with lock
+                DataTable uiSnapshot;
+                lock (dashboardStateLock)
+                {
+                    if (dashboardDisposed)
+                        return;
 
-                // Quick Controls always use all devices.
+                    dashboardDevices.Reset();
+                    dashboardDevices.Merge(dt);
+                    cachedTotalDevices = totalCount;
+                    cachedActiveDevices = activeCount;
+                    uiSnapshot = dashboardDevices.Copy();
+                }
 
-                RefreshQuickControlStatus(dashboardDevices);
-
-                // Preserve the current search.
-
-                ApplyDeviceSearch();
+                SafeDashboardInvoke(() =>
+                {
+                    using (uiSnapshot)
+                    {
+                        RefreshQuickControlStatus(uiSnapshot);
+                        ApplyDeviceSearch();
+                    }
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled cleanly during shutdown or new refresh.
             }
             catch (Exception ex)
             {
-                if (isRefreshingDashboard)
+                if (silentOnError || isRefreshingDashboard)
                 {
                     System.Diagnostics.Debug.WriteLine($"Could not refresh dashboard devices. {ex}");
                     return;
                 }
-                dashboardDevices.Reset();
 
-                lblnodevices.Text = "Unavailable";
+                lock (dashboardStateLock)
+                {
+                    if (!dashboardDisposed)
+                        dashboardDevices.Reset();
+                    cachedTotalDevices = 0;
+                    cachedActiveDevices = 0;
+                }
 
-                lblonn.Text = "N/A";
-                lblonn2.Text = "N/A";
-                lblonn3.Text = "N/A";
+                SafeDashboardBeginInvoke(() =>
+                {
+                    lblnodevices.Text = "Unavailable";
 
-                tableLayoutPanel1.Visible = false;
+                    lblonn.Text = "N/A";
+                    lblonn2.Text = "N/A";
+                    lblonn3.Text = "N/A";
 
-                MessageBox.Show(
-                    "Unable to load dashboard devices: " +
-                    ex.Message
-                );
+                    tableLayoutPanel1.Visible = false;
+
+                    MessageBox.Show(
+                        "Unable to load dashboard devices: " +
+                        ex.Message
+                    );
+                });
             }
         }
 
@@ -211,78 +256,87 @@ namespace Smarthome_.net9
 
         private void ApplyDeviceSearch()
         {
-            if (!UserSession.IsLoggedIn)
+            if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
                 return;
 
-            if (!dashboardDevices.Columns.Contains("DeviceID"))
-                return;
-
-            string search =
-                txtSearchDevices.Text.Trim();
-
-            using DataTable filteredDevices =
-                dashboardDevices.Clone();
-
-            foreach (DataRow row in dashboardDevices.Rows)
+            DataTable sourceCopy;
+            lock (dashboardStateLock)
             {
-                string deviceName =
-                    row["DeviceName"].ToString() ?? "";
+                if (dashboardDisposed || !dashboardDevices.Columns.Contains("DeviceID"))
+                    return;
 
-                string roomName =
-                    row["RoomName"].ToString() ?? "";
+                sourceCopy = dashboardDevices.Copy();
+            }
 
-                string deviceType =
-                    row["DeviceType"].ToString() ?? "";
+            using (sourceCopy)
+            {
+                string search =
+                    txtSearchDevices.Text.Trim();
 
-                bool isOn =
-                    Convert.ToBoolean(row["IsOn"]);
+                using DataTable filteredDevices =
+                    sourceCopy.Clone();
 
-                bool isOnline =
-                    Convert.ToBoolean(row["IsOnline"]);
-
-                string status = !isOnline
-                    ? "Offline"
-                    : isOn ? "ON" : "OFF";
-
-                bool matches =
-                    string.IsNullOrWhiteSpace(search) ||
-
-                    deviceName.Contains(
-                        search,
-                        StringComparison.OrdinalIgnoreCase
-                    ) ||
-
-                    roomName.Contains(
-                        search,
-                        StringComparison.OrdinalIgnoreCase
-                    ) ||
-
-                    deviceType.Contains(
-                        search,
-                        StringComparison.OrdinalIgnoreCase
-                    ) ||
-
-                    status.Equals(
-                        search,
-                        StringComparison.OrdinalIgnoreCase
-                    );
-
-                if (matches)
+                foreach (DataRow row in sourceCopy.Rows)
                 {
-                    filteredDevices.ImportRow(row);
+                    string deviceName =
+                        row["DeviceName"].ToString() ?? "";
+
+                    string roomName =
+                        row["RoomName"].ToString() ?? "";
+
+                    string deviceType =
+                        row["DeviceType"].ToString() ?? "";
+
+                    bool isOn =
+                        Convert.ToBoolean(row["IsOn"]);
+
+                    bool isOnline =
+                        Convert.ToBoolean(row["IsOnline"]);
+
+                    string status = !isOnline
+                        ? "Offline"
+                        : isOn ? "ON" : "OFF";
+
+                    bool matches =
+                        string.IsNullOrWhiteSpace(search) ||
+
+                        deviceName.Contains(
+                            search,
+                            StringComparison.OrdinalIgnoreCase
+                        ) ||
+
+                        roomName.Contains(
+                            search,
+                            StringComparison.OrdinalIgnoreCase
+                        ) ||
+
+                        deviceType.Contains(
+                            search,
+                            StringComparison.OrdinalIgnoreCase
+                        ) ||
+
+                        status.Equals(
+                            search,
+                            StringComparison.OrdinalIgnoreCase
+                        );
+
+                    if (matches)
+                    {
+                        filteredDevices.ImportRow(row);
+                    }
                 }
-            }
 
-            if (string.IsNullOrWhiteSpace(search))
-            {
-                SetText(lblnodevices, $"{dashboardDevices.Rows.Count} Devices");
-            }
-            else
-            {
-                SetText(lblnodevices, $"{filteredDevices.Rows.Count} / {dashboardDevices.Rows.Count} Devices");
-            }
+                if (string.IsNullOrWhiteSpace(search))
+                {
+                    SetText(lblnodevices, $"{sourceCopy.Rows.Count} Devices");
+                }
+                else
+                {
+                    SetText(lblnodevices, $"{filteredDevices.Rows.Count} / {sourceCopy.Rows.Count} Devices");
+                }
 
-            BuildDeviceTable(filteredDevices);
+                BuildDeviceTable(filteredDevices);
+            }
         }
 
         // ==========================================
@@ -465,10 +519,10 @@ namespace Smarthome_.net9
         }
 
         // ==========================================
-        // DIRECT DEVICE CONTROL
+        // DIRECT DEVICE CONTROL (ASYNC)
         // ==========================================
 
-        private void ToggleDashboardDevice(
+        private async void ToggleDashboardDevice(
             int deviceID,
             bool currentStatus)
         {
@@ -481,12 +535,14 @@ namespace Smarthome_.net9
                 return;
             }
 
+            int userId = UserSession.UserID;
+
             try
             {
                 bool newStatus = !currentStatus;
 
                 int rows =
-                    DatabaseHelper.ExecuteNonQuery(
+                    await DatabaseHelper.ExecuteNonQueryAsync(
 
                     @"UPDATE D
 
@@ -501,39 +557,15 @@ namespace Smarthome_.net9
                         AND R.UserID = @UserID
                         AND D.IsOnline = 1
                         AND D.IsOn = @CurrentStatus",
-
-                    new SqlParameter(
-                        "@NewStatus",
-                        SqlDbType.Bit
-                    )
-                    {
-                        Value = newStatus
-                    },
-
-                    new SqlParameter(
-                        "@CurrentStatus",
-                        SqlDbType.Bit
-                    )
-                    {
-                        Value = currentStatus
-                    },
-
-                    new SqlParameter(
-                        "@DeviceID",
-                        SqlDbType.Int
-                    )
-                    {
-                        Value = deviceID
-                    },
-
-                    new SqlParameter(
-                        "@UserID",
-                        SqlDbType.Int
-                    )
-                    {
-                        Value = UserSession.UserID
-                    }
+                    CancellationToken.None,
+                    new SqlParameter("@NewStatus", SqlDbType.Bit) { Value = newStatus },
+                    new SqlParameter("@CurrentStatus", SqlDbType.Bit) { Value = currentStatus },
+                    new SqlParameter("@DeviceID", SqlDbType.Int) { Value = deviceID },
+                    new SqlParameter("@UserID", SqlDbType.Int) { Value = userId }
                 );
+
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                    return;
 
                 if (rows == 0)
                 {
@@ -548,7 +580,7 @@ namespace Smarthome_.net9
                 else
                 {
                     string deviceName = Convert.ToString(
-                        DatabaseHelper.ExecuteScalar(
+                        await DatabaseHelper.ExecuteScalarAsync(
 
                             @"SELECT D.DeviceName
               FROM dbo.Devices D
@@ -556,46 +588,38 @@ namespace Smarthome_.net9
                   ON D.RoomID = R.RoomID
               WHERE D.DeviceID = @DeviceID
                 AND R.UserID = @UserID",
-
-                            new SqlParameter(
-                                "@DeviceID", deviceID),
-
-                            new SqlParameter(
-                                "@UserID", UserSession.UserID)
+                            CancellationToken.None,
+                            new SqlParameter("@DeviceID", deviceID),
+                            new SqlParameter("@UserID", userId)
                         )
                     ) ?? "Device";
 
-                    NotificationService.CreateNotification(
-                        UserSession.UserID,
-
-                        newStatus
-                            ? "Device Turned On"
-                            : "Device Turned Off",
-
-                        $"{deviceName} was turned " +
-                        (newStatus ? "ON." : "OFF."),
-
-                        "Device"
-                    );
+                    await Task.Run(() =>
+                        NotificationService.CreateNotification(
+                            userId,
+                            newStatus ? "Device Turned On" : "Device Turned Off",
+                            $"{deviceName} was turned " + (newStatus ? "ON." : "OFF."),
+                            "Device"));
                 }
 
-                BeginInvoke(new Action(() =>
+                if (!IsDisposed && !Disposing)
                 {
-                    if (!IsDisposed)
-                    {
-                        LoadDeviceOverview();
-                    }
-                }));
+                    await LoadDeviceOverviewAsync(silentOnError: false, CancellationToken.None);
+                    UpdateSyncStatsBanner();
+                }
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
-                    "Unable to update device: " +
-                    ex.Message,
-                    "Database Error",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
+                if (!IsDisposed && !Disposing)
+                {
+                    MessageBox.Show(
+                        "Unable to update device: " +
+                        ex.Message,
+                        "Database Error",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                }
             }
         }
 
@@ -699,18 +723,25 @@ namespace Smarthome_.net9
         }
 
         // ==========================================
-        // ENERGY USAGE
+        // ENERGY USAGE (ASYNC)
         // ==========================================
 
         private void LoadEnergyUsage()
         {
-            if (!UserSession.IsLoggedIn)
+            _ = LoadEnergyUsageAsync(silentOnError: false, CancellationToken.None);
+        }
+
+        private async Task LoadEnergyUsageAsync(bool silentOnError, CancellationToken cancellationToken)
+        {
+            if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
                 return;
 
             try
             {
+                int userId = UserSession.UserID;
+
                 using DataTable dt =
-                    DatabaseHelper.ExecuteQuery(
+                    await DatabaseHelper.ExecuteQueryAsync(
 
                     @"SELECT
                         CAST(E.ReadingTime AS DATE)
@@ -745,12 +776,12 @@ namespace Smarthome_.net9
                           CAST(E.ReadingTime AS DATE)
 
                       ORDER BY ReadingDate",
+                    cancellationToken,
+                    new SqlParameter("@UserID", userId)
+                ).ConfigureAwait(false);
 
-                    new SqlParameter(
-                        "@UserID",
-                        UserSession.UserID
-                    )
-                );
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                    return;
 
                 var nextValues = new float[12];
 
@@ -798,46 +829,57 @@ namespace Smarthome_.net9
                     }
                 }
 
-                SetText(lblCLOCK, $"{todayEnergy:0.00##} kWh");
-                SetText(lblenergy, "Today's Energy · Includes simulated usage");
-
-                if (hasToday &&
-                    hasYesterday &&
-                    yesterdayEnergy > 0)
+                SafeDashboardInvoke(() =>
                 {
-                    decimal change =
-                        ((todayEnergy - yesterdayEnergy)
-                        / yesterdayEnergy) * 100;
+                    SetText(lblCLOCK, $"{todayEnergy:0.00##} kWh");
+                    SetText(lblenergy, "Today's Energy · Includes simulated usage");
 
-                    string arrow = change > 0
-                        ? "↑"
-                        : change < 0 ? "↓" : "";
+                    if (hasToday &&
+                        hasYesterday &&
+                        yesterdayEnergy > 0)
+                    {
+                        decimal change =
+                            ((todayEnergy - yesterdayEnergy)
+                            / yesterdayEnergy) * 100;
 
-                    SetLabel(lblenergychange, $"{arrow} {Math.Abs(change):F1}% vs yesterday",
-                        change > 0 ? Color.OrangeRed : Color.LimeGreen);
-                }
-                else
-                {
-                    SetLabel(lblenergychange, "No comparison data", Color.Silver);
-                }
+                        string arrow = change > 0
+                            ? "↑"
+                            : change < 0 ? "↓" : "";
 
-                SetEnergySeries(nextValues);
+                        SetLabel(lblenergychange, $"{arrow} {Math.Abs(change):F1}% vs yesterday",
+                            change > 0 ? Color.OrangeRed : Color.LimeGreen);
+                    }
+                    else
+                    {
+                        SetLabel(lblenergychange, "No comparison data", Color.Silver);
+                    }
+
+                    SetEnergySeries(nextValues);
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled cleanly during shutdown or new refresh.
             }
             catch (Exception ex)
             {
-                if (isRefreshingDashboard)
+                if (silentOnError || isRefreshingDashboard)
                 {
                     System.Diagnostics.Debug.WriteLine($"Could not refresh dashboard energy. {ex}");
                     return;
                 }
-                SetEnergySeries(new float[12]);
-                SetText(lblCLOCK, "N/A");
-                SetLabel(lblenergychange, "Data unavailable", Color.Silver);
 
-                MessageBox.Show(
-                    "Unable to load energy usage: " +
-                    ex.Message
-                );
+                SafeDashboardBeginInvoke(() =>
+                {
+                    SetEnergySeries(new float[12]);
+                    SetText(lblCLOCK, "N/A");
+                    SetLabel(lblenergychange, "Data unavailable", Color.Silver);
+
+                    MessageBox.Show(
+                        "Unable to load energy usage: " +
+                        ex.Message
+                    );
+                });
             }
         }
 

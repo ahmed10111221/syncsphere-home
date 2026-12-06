@@ -18,7 +18,7 @@ namespace WinFormsApp2
         // INITIALIZE TRIGGERS UI
         // ==========================================
 
-        private void InitializeTriggersUI()
+        private void InitializeTriggersUI(bool loadImmediately = true)
         {
             pnlTriggers.AutoScrollPosition = Point.Empty;
 
@@ -98,23 +98,34 @@ namespace WinFormsApp2
 
             ResizeTriggerCards();
 
-            LoadTriggers();
+            if (loadImmediately)
+            {
+                LoadTriggers();
+            }
         }
 
 
         // ==========================================
-        // LOAD SAVED TRIGGERS
+        // LOAD SAVED TRIGGERS (ASYNC)
         // ==========================================
 
         private void LoadTriggers()
         {
-            if (!UserSession.IsLoggedIn)
+            _ = LoadTriggersAsync();
+        }
+
+        private async System.Threading.Tasks.Task LoadTriggersAsync(
+            System.Threading.CancellationToken cancellationToken = default)
+        {
+            if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
                 return;
 
             try
             {
+                int userId = UserSession.UserID;
+
                 using DataTable dt =
-                    DatabaseHelper.ExecuteQuery(
+                    await DatabaseHelper.ExecuteQueryAsync(
                         @"SELECT
                             TriggerID,
                             TriggerType,
@@ -128,15 +139,12 @@ namespace WinFormsApp2
                           WHERE UserID = @UserID
 
                           ORDER BY TriggerID",
-
-                        new SqlParameter(
-                            "@UserID",
-                            SqlDbType.Int
-                        )
-                        {
-                            Value = UserSession.UserID
-                        }
+                        cancellationToken,
+                        new SqlParameter("@UserID", SqlDbType.Int) { Value = userId }
                     );
+
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                    return;
 
                 flpSavedTriggers.SuspendLayout();
 
@@ -189,12 +197,19 @@ namespace WinFormsApp2
                     ResizeTriggerCards();
                 }
             }
+            catch (OperationCanceledException)
+            {
+                // Cancelled cleanly during reload or navigation.
+            }
             catch (Exception ex)
             {
-                ShowDatabaseError(
-                    "Unable to load triggers: " +
-                    ex.Message
-                );
+                if (!IsDisposed && !Disposing)
+                {
+                    ShowDatabaseError(
+                        "Unable to load triggers: " +
+                        ex.Message
+                    );
+                }
             }
         }
 
