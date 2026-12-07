@@ -19,36 +19,39 @@ namespace SmartHome{
         private readonly Font deviceNameFont = new("Segoe UI", 10);
         private readonly Font deviceHeadingFont = new("Segoe UI", 12);
         private readonly Font rankingHeadingFont = new("Segoe UI", 12, FontStyle.Bold);
+        private readonly System.Windows.Forms.Timer clockTimer;
 
         public Energycontrol()
         {
             InitializeComponent();
             lblene.Text += " · Includes simulated usage";
+
+            Action updateClock = () =>
+            {
+                if (IsDisposed || Disposing)
+                    return;
+
+                lbldate.Text = DateTime.Now.ToString("ddd, MMM d, yyyy");
+                lbltime.Text = DateTime.Now.ToString("hh:mm tt");
+            };
+
+            updateClock();
+
+            clockTimer = new System.Windows.Forms.Timer();
+            clockTimer.Interval = 1000; // 1000 مللي ثانية = ثانية واحدة
+            clockTimer.Tick += (s, e) => updateClock();
+            clockTimer.Start();
+
             Disposed += (_, _) =>
             {
+                clockTimer.Stop();
+                clockTimer.Dispose();
+                DisposeEnergyReportModule();
                 deviceSmallFont.Dispose();
                 deviceNameFont.Dispose();
                 deviceHeadingFont.Dispose();
                 rankingHeadingFont.Dispose();
             };
-
-            
-
-            Action updateClock = () =>
-            {
-                lbldate.Text = DateTime.Now.ToString("ddd, MMM d, yyyy"); 
-                lbltime.Text = DateTime.Now.ToString("hh:mm tt");        
-            };
-
-           
-            updateClock();
-
-            System.Windows.Forms.Timer clockTimer = new System.Windows.Forms.Timer();
-
-            clockTimer.Interval = 1000; // 1000 مللي ثانية = ثانية واحدة
-            clockTimer.Tick += (s, e) => updateClock();
-            clockTimer.Start();
-
 
             this.DoubleBuffered = true; 
 
@@ -88,6 +91,11 @@ namespace SmartHome{
             pnlback.Paint += pnlback_Paint;
             AddRoundedBorder(pnltop,borderCol);
             AddRoundedBorder(pnleco, borderCol);
+
+            if (LicenseManager.UsageMode != LicenseUsageMode.Designtime)
+            {
+                InitializeEnergyReportModule();
+            }
 
         }
 

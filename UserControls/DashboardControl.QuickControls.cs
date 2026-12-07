@@ -69,8 +69,9 @@ namespace Smarthome_.net9
                     return;
                 }
 
-                LoadDeviceOverview();
-                LoadEnergyUsage();
+                await Task.WhenAll(
+                    LoadDeviceOverviewAsync(silentOnError: false, CancellationToken.None),
+                    LoadEnergyUsageAsync(silentOnError: false, CancellationToken.None));
             }
             catch (Exception ex) when (ex is SqlException or InvalidOperationException)
             {
@@ -85,12 +86,17 @@ namespace Smarthome_.net9
             }
         }
 
-        private void ToggleQuickDevices(
+        private bool quickDeviceChangePending;
+
+        private async void ToggleQuickDevices(
             string deviceType,
             string alternativeType)
         {
-            if (!UserSession.IsLoggedIn)
+            if (!UserSession.IsLoggedIn || quickDeviceChangePending || IsDisposed)
                 return;
+
+            int userId = UserSession.UserID;
+            quickDeviceChangePending = true;
 
             try
             {
@@ -121,32 +127,15 @@ namespace Smarthome_.net9
                           (@DeviceType, @AlternativeType)
                       AND D.IsOnline = 1;";
 
-                int rows = DatabaseHelper.ExecuteNonQuery(
+                int rows = await DatabaseHelper.ExecuteNonQueryAsync(
                     query,
+                    CancellationToken.None,
+                    new SqlParameter("@UserID", SqlDbType.Int) { Value = userId },
+                    new SqlParameter("@DeviceType", SqlDbType.NVarChar, 50) { Value = deviceType },
+                    new SqlParameter("@AlternativeType", SqlDbType.NVarChar, 50) { Value = alternativeType });
 
-                    new SqlParameter(
-                        "@UserID",
-                        SqlDbType.Int)
-                    {
-                        Value = UserSession.UserID
-                    },
-
-                    new SqlParameter(
-                        "@DeviceType",
-                        SqlDbType.NVarChar,
-                        50)
-                    {
-                        Value = deviceType
-                    },
-
-                    new SqlParameter(
-                        "@AlternativeType",
-                        SqlDbType.NVarChar,
-                        50)
-                    {
-                        Value = alternativeType
-                    }
-                );
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                    return;
 
                 if (rows == 0)
                 {
@@ -160,18 +149,26 @@ namespace Smarthome_.net9
                     return;
                 }
 
-                LoadDeviceOverview();
-                LoadEnergyUsage();
+                await Task.WhenAll(
+                    LoadDeviceOverviewAsync(silentOnError: false, CancellationToken.None),
+                    LoadEnergyUsageAsync(silentOnError: false, CancellationToken.None));
             }
             catch (Exception ex)
             {
-                MessageBox.Show(
-                    "Unable to control devices.\n" +
-                    ex.Message,
-                    "Quick Controls Error",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
+                if (!IsDisposed && !Disposing)
+                {
+                    MessageBox.Show(
+                        "Unable to control devices.\n" +
+                        ex.Message,
+                        "Quick Controls Error",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                }
+            }
+            finally
+            {
+                quickDeviceChangePending = false;
             }
         }
 

@@ -27,6 +27,8 @@ namespace WinFormsApp2
 
         private AutomationEngine? automationEngine;
 
+        internal AutomationEngine? CurrentAutomationEngine => automationEngine;
+
         private bool automationEngineDisposed = false;
         private EnergyConsumptionSimulator? energySimulator;
         private Task? energyShutdown;
@@ -256,8 +258,34 @@ namespace WinFormsApp2
                 DateTime.Now.ToString("HH:mm:ss")
             );
 
-            // Device states are updated in the database.
-            // Pages will load the latest values when reopened.
+            // Thread-safe marshal back to the UI thread so the active Home Dashboard refreshes live.
+            if (!IsHandleCreated)
+                return;
+
+            try
+            {
+                if (InvokeRequired)
+                {
+                    BeginInvoke(new Action(NotifyActivePageOfAutomation));
+                }
+                else
+                {
+                    NotifyActivePageOfAutomation();
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private void NotifyActivePageOfAutomation()
+        {
+            if (IsDisposed || Disposing)
+                return;
+
+            if (pnlMainArea.Controls.Cast<Control>().FirstOrDefault() is Smarthome_.net9.dashboard home)
+            {
+                home.NotifyBackgroundAutomationExecuted();
+            }
         }
 
 

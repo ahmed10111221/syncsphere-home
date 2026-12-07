@@ -102,11 +102,9 @@ namespace WinFormsApp2
 
             InitializeRulesUI();
 
-            LoadRoutines();
+            InitializeTriggersUI(loadImmediately: false);
 
-            LoadRules();
-
-            InitializeTriggersUI();
+            InitializeBackgroundWorkerUI();
         }
 
 
@@ -126,17 +124,25 @@ namespace WinFormsApp2
 
 
         // ==========================================
-        // LOAD ROUTINES
+        // LOAD ROUTINES (ASYNC)
         // ==========================================
 
         private void LoadRoutines()
         {
-            if (!UserSession.IsLoggedIn)
+            _ = LoadRoutinesAsync();
+        }
+
+        private async System.Threading.Tasks.Task LoadRoutinesAsync(
+            System.Threading.CancellationToken cancellationToken = default)
+        {
+            if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
                 return;
 
             try
             {
-                DataTable dt = DatabaseHelper.ExecuteQuery(
+                int userId = UserSession.UserID;
+
+                using DataTable dt = await DatabaseHelper.ExecuteQueryAsync(
                     @"SELECT RoutineID,
                              RoutineName,
                              Description,
@@ -145,12 +151,12 @@ namespace WinFormsApp2
                       FROM dbo.Routines
                       WHERE UserID = @UserID
                       ORDER BY RoutineID",
-
-                    new SqlParameter(
-                        "@UserID",
-                        UserSession.UserID
-                    )
+                    cancellationToken,
+                    new SqlParameter("@UserID", userId)
                 );
+
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                    return;
 
                 flpRoutines.SuspendLayout();
 
@@ -208,11 +214,18 @@ namespace WinFormsApp2
                     timeline?.LoadSchedules();
                 }
             }
+            catch (OperationCanceledException)
+            {
+                // Cancelled safely when reloading or navigating away.
+            }
             catch (Exception ex)
             {
-                ShowDatabaseError(
-                    "Unable to load routines: " + ex.Message
-                );
+                if (!IsDisposed && !Disposing)
+                {
+                    ShowDatabaseError(
+                        "Unable to load routines: " + ex.Message
+                    );
+                }
             }
         }
 
@@ -421,6 +434,37 @@ namespace WinFormsApp2
                 DeleteRoutine(routineID);
             };
 
+            // Run in Background Worker Thread
+            Button btnRunNow = new Button
+            {
+                Text = "▶ Run Now",
+
+                Size = new Size(120, 30),
+
+                Location = new Point(95, 10),
+
+                BackColor = Color.FromArgb(46, 155, 100),
+
+                ForeColor = Color.White,
+
+                FlatStyle = FlatStyle.Flat,
+
+                Font = new Font(
+                    "Segoe UI",
+                    9,
+                    FontStyle.Bold
+                ),
+
+                Cursor = Cursors.Hand
+            };
+
+            btnRunNow.FlatAppearance.BorderSize = 0;
+
+            btnRunNow.Click += (s, e) =>
+            {
+                RunSingleRoutineInBackground(routineID, routineName);
+            };
+
             // Details
             Button btnDetails = new Button
             {
@@ -457,6 +501,7 @@ namespace WinFormsApp2
             card.Controls.Add(lblTrigger);
             card.Controls.Add(lblStatus);
             card.Controls.Add(btnDelete);
+            card.Controls.Add(btnRunNow);
             card.Controls.Add(btnDetails);
 
             UiRoundHelper.ApplyRoundedRegion(card, WinFormsApp2.Controls.RoundedUIHelper.CardRadius);
@@ -703,19 +748,29 @@ namespace WinFormsApp2
 
 
         // ==========================================
-        // LOAD RULES FROM DATABASE
+        // LOAD RULES FROM DATABASE (ASYNC)
         // ==========================================
 
         private void LoadRules()
         {
+            _ = LoadRulesAsync();
+        }
+
+        private async System.Threading.Tasks.Task LoadRulesAsync(
+            System.Threading.CancellationToken cancellationToken = default)
+        {
             if (!UserSession.IsLoggedIn ||
-                rulesContainer == null)
+                rulesContainer == null ||
+                IsDisposed ||
+                Disposing)
                 return;
 
             try
             {
+                int userId = UserSession.UserID;
+
                 DataTable newData =
-                    DatabaseHelper.ExecuteQuery(
+                    await DatabaseHelper.ExecuteQueryAsync(
                         @"SELECT RuleID,
                                  RuleName,
                                  TriggerType,
@@ -726,12 +781,15 @@ namespace WinFormsApp2
                           FROM dbo.AutomationRules
                           WHERE UserID = @UserID
                           ORDER BY RuleID",
-
-                        new SqlParameter(
-                            "@UserID",
-                            UserSession.UserID
-                        )
+                        cancellationToken,
+                        new SqlParameter("@UserID", userId)
                     );
+
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                {
+                    newData.Dispose();
+                    return;
+                }
 
                 rulesData.Dispose();
 
@@ -741,11 +799,18 @@ namespace WinFormsApp2
                     rulesSearch?.Text.Trim() ?? ""
                 );
             }
+            catch (OperationCanceledException)
+            {
+                // Cancelled cleanly during reload or navigation.
+            }
             catch (Exception ex)
             {
-                ShowDatabaseError(
-                    "Unable to load rules: " + ex.Message
-                );
+                if (!IsDisposed && !Disposing)
+                {
+                    ShowDatabaseError(
+                        "Unable to load rules: " + ex.Message
+                    );
+                }
             }
         }
 

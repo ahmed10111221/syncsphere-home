@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Data;
 using System.Drawing;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Data.SqlClient;
 using WinFormsApp2.classes;
@@ -13,14 +15,21 @@ namespace Smarthome_.net9
 
         private void LoadIndoorClimate()
         {
-            if (!UserSession.IsLoggedIn)
+            _ = LoadIndoorClimateAsync(silentOnError: false, CancellationToken.None);
+        }
+
+        private async Task LoadIndoorClimateAsync(bool silentOnError, CancellationToken cancellationToken)
+        {
+            if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
             {
-                ResetIndoorClimate();
+                SafeDashboardBeginInvoke(ResetIndoorClimate);
                 return;
             }
 
             try
             {
+                int userId = UserSession.UserID;
+
                 string query = @"
                     SELECT TOP 1
                         R.RoomName,
@@ -37,60 +46,59 @@ namespace Smarthome_.net9
                         C.ReadingTime DESC,
                         C.ReadingID DESC";
 
-                using DataTable dt = DatabaseHelper.ExecuteQuery(
+                using DataTable dt = await DatabaseHelper.ExecuteQueryAsync(
                     query,
-                    new SqlParameter(
-                        "@UserID",
-                        UserSession.UserID
-                    )
-                );
+                    cancellationToken,
+                    new SqlParameter("@UserID", userId)).ConfigureAwait(false);
+
+                if (IsDisposed || Disposing || userId != UserSession.UserID)
+                    return;
 
                 if (dt.Rows.Count == 0)
                 {
-                    ResetIndoorClimate();
+                    SafeDashboardBeginInvoke(ResetIndoorClimate);
                     return;
                 }
 
                 DataRow row = dt.Rows[0];
 
-                string roomName =
-                    Convert.ToString(row["RoomName"]) ?? "";
+                string roomName = Convert.ToString(row["RoomName"]) ?? "";
+                decimal temperature = Convert.ToDecimal(row["Temperature"]);
+                decimal humidity = Convert.ToDecimal(row["Humidity"]);
+                int airQuality = Convert.ToInt32(row["AirQuality"]);
+                bool isSimulated = Convert.ToBoolean(row["IsSimulated"]);
 
-                decimal temperature =
-                    Convert.ToDecimal(row["Temperature"]);
-
-                decimal humidity =
-                    Convert.ToDecimal(row["Humidity"]);
-
-                int airQuality =
-                    Convert.ToInt32(row["AirQuality"]);
-
-                bool isSimulated =
-                    Convert.ToBoolean(row["IsSimulated"]);
-
-                SetText(lblClimateRoom, roomName);
-                SetLabel(lblClimateTemperature, $"Temperature: {temperature:0.#}°C", Color.LightGreen);
-                SetLabel(lblClimateHumidity, $"Humidity: {humidity:0.#}%", Color.LightGreen);
-                SetLabel(lblClimateAirQuality, $"Air Quality: {airQuality}", GetAirQualityColor(airQuality));
-                SetLabel(lblcomfortable, isSimulated ? "Simulated" : "Live", Color.White);
-                SetClimateTemperature(temperature);
+                SafeDashboardInvoke(() =>
+                {
+                    SetText(lblClimateRoom, roomName);
+                    SetLabel(lblClimateTemperature, $"Temperature: {temperature:0.#}°C", Color.LightGreen);
+                    SetLabel(lblClimateHumidity, $"Humidity: {humidity:0.#}%", Color.LightGreen);
+                    SetLabel(lblClimateAirQuality, $"Air Quality: {airQuality}", GetAirQualityColor(airQuality));
+                    SetLabel(lblcomfortable, isSimulated ? "Simulated" : "Live", Color.White);
+                    SetClimateTemperature(temperature);
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled cleanly during shutdown or new refresh.
             }
             catch (Exception ex)
             {
-                if (isRefreshingDashboard)
+                if (silentOnError || isRefreshingDashboard)
                 {
                     System.Diagnostics.Debug.WriteLine($"Could not refresh indoor climate. {ex}");
                     return;
                 }
-                ResetIndoorClimate();
 
-                MessageBox.Show(
-                    "Unable to load climate readings.\n"
-                    + ex.Message,
-                    "Climate Error",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning
-                );
+                SafeDashboardBeginInvoke(() =>
+                {
+                    ResetIndoorClimate();
+                    MessageBox.Show(
+                        "Unable to load climate readings.\n" + ex.Message,
+                        "Climate Error",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                });
             }
         }
 
