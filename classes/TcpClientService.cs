@@ -16,7 +16,12 @@ namespace WinFormsApp2.classes
         private TcpClient? _client;
         private NetworkStream? _stream;
         private CancellationTokenSource? _cts;
+        private CancellationTokenSource? _pendingConnectCts;
+        private Task? _receiveLoopTask;
+
+        private readonly SemaphoreSlim _connectionLock = new(1, 1);
         private readonly SemaphoreSlim _sendLock = new(1, 1);
+        private readonly object _connectCtsSync = new();
 
         public bool IsConnected => _client != null && _client.Connected;
         public string CurrentServerIP { get; private set; } = "127.0.0.1";
@@ -29,52 +34,86 @@ namespace WinFormsApp2.classes
 
         private TcpClientService() { }
 
-        public async Task ConnectAsync(string ipAddress, int port)
-        {
-            if (IsConnected)
-            {
-                LogAdded?.Invoke("[Warning] Already connected to the server.");
-                return;
-            }
+        public Task ConnectAsync(string ipAddress, int port)
+            => ConnectAsync(ipAddress, port, CancellationToken.None);
 
+        public async Task ConnectAsync(string ipAddress, int port, CancellationToken cancellationToken)
+        {
             if (string.IsNullOrWhiteSpace(ipAddress) || !IPAddress.TryParse(ipAddress.Trim(), out _))
                 throw new ArgumentException("Please enter a valid IPv4 address (e.g., 127.0.0.1).");
 
             if (port < 1 || port > 65535)
                 throw new ArgumentException("Port number must be between 1 and 65535.");
 
+            using CancellationTokenSource attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            lock (_connectCtsSync)
+            {
+                _pendingConnectCts = attemptCts;
+            }
+
+            bool lockAcquired = false;
             try
             {
-                CleanupResources();
+                await _connectionLock.WaitAsync(attemptCts.Token);
+                lockAcquired = true;
 
-                _client = new TcpClient();
-                _cts = new CancellationTokenSource();
+                if (IsConnected)
+                {
+                    LogAdded?.Invoke("[Warning] Already connected to the server.");
+                    return;
+                }
+
+                await CleanupConnectionInternalAsync();
+
+                var client = new TcpClient();
+                var receiveCts = new CancellationTokenSource();
+
+                _client = client;
+                _cts = receiveCts;
                 CurrentServerIP = ipAddress.Trim();
                 CurrentPort = port;
 
                 LogAdded?.Invoke($"[Connecting] Connecting to {CurrentServerIP}:{CurrentPort}...");
-                await _client.ConnectAsync(CurrentServerIP, CurrentPort);
+                await client.ConnectAsync(CurrentServerIP, CurrentPort, attemptCts.Token);
 
-                _stream = _client.GetStream();
+                _stream = client.GetStream();
                 ConnectionStatusChanged?.Invoke(true, "Connected");
                 LogAdded?.Invoke($"[Connected] Connected to {CurrentServerIP}:{CurrentPort}");
 
-                // بدء استقبال الرسايل باستمرار في الخلفية
-                _ = Task.Run(() => ReceiveLoopAsync(_cts.Token));
+                // بدء استقبال الرسايل باستمرار في الخلفية مع الاحتفاظ بالـ Task لتنظيفه عند الإغلاق
+                _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(receiveCts.Token));
+            }
+            catch (OperationCanceledException)
+            {
+                await CleanupConnectionInternalAsync();
+                ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                LogAdded?.Invoke("[Cancelled] Connection attempt was cancelled.");
+                throw;
             }
             catch (SocketException ex)
             {
-                CleanupResources();
+                await CleanupConnectionInternalAsync();
                 ConnectionStatusChanged?.Invoke(false, "Disconnected");
                 LogAdded?.Invoke($"[Connection Failed] Server unreachable: {ex.Message}");
                 throw;
             }
             catch (Exception ex)
             {
-                CleanupResources();
+                await CleanupConnectionInternalAsync();
                 ConnectionStatusChanged?.Invoke(false, "Disconnected");
                 LogAdded?.Invoke($"[Error] {ex.Message}");
                 throw;
+            }
+            finally
+            {
+                lock (_connectCtsSync)
+                {
+                    if (ReferenceEquals(_pendingConnectCts, attemptCts))
+                        _pendingConnectCts = null;
+                }
+
+                if (lockAcquired)
+                    _connectionLock.Release();
             }
         }
 
@@ -86,7 +125,8 @@ namespace WinFormsApp2.classes
 
         public async Task SendRawLineAsync(string data)
         {
-            if (!IsConnected || _stream == null)
+            NetworkStream? stream = _stream;
+            if (!IsConnected || stream == null)
                 throw new InvalidOperationException("Cannot send data: Client is not connected to the server.");
 
             if (string.IsNullOrWhiteSpace(data))
@@ -98,8 +138,12 @@ namespace WinFormsApp2.classes
             await _sendLock.WaitAsync();
             try
             {
-                await _stream.WriteAsync(buffer, 0, buffer.Length);
-                await _stream.FlushAsync();
+                stream = _stream;
+                if (!IsConnected || stream == null)
+                    throw new InvalidOperationException("Cannot send data: Client is not connected to the server.");
+
+                await stream.WriteAsync(buffer, 0, buffer.Length);
+                await stream.FlushAsync();
                 LogAdded?.Invoke($"[Sent] {framedData.Trim()}");
             }
             catch (IOException ex)
@@ -117,22 +161,34 @@ namespace WinFormsApp2.classes
         private async Task ReceiveLoopAsync(CancellationToken token)
         {
             byte[] buffer = new byte[4096];
+            char[] charBuffer = new char[4096];
+            Decoder utf8Decoder = Encoding.UTF8.GetDecoder();
             StringBuilder messageBuffer = new();
+            NetworkStream? stream = _stream;
 
             try
             {
-                while (!token.IsCancellationRequested && _stream != null && IsConnected)
+                while (!token.IsCancellationRequested && stream != null && IsConnected)
                 {
-                    int bytesRead = await _stream.ReadAsync(buffer, 0, buffer.Length, token);
+                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, token);
 
                     if (bytesRead == 0)
                     {
+                        // تفريغ أي بايتات متبقية في الـ Decoder عند إغلاق السيرفر
+                        int trailingChars = utf8Decoder.GetChars(Array.Empty<byte>(), 0, 0, charBuffer, 0, flush: true);
+                        if (trailingChars > 0)
+                            messageBuffer.Append(charBuffer, 0, trailingChars);
+
                         LogAdded?.Invoke("[Disconnected] Server closed the connection.");
                         break;
                     }
 
-                    string chunk = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                    messageBuffer.Append(chunk);
+                    // فك تشفير UTF-8 بشكل تراكمي لمنع تلف الحروف العربية المقسمة على أكثر من Read
+                    int charsDecoded = utf8Decoder.GetChars(buffer, 0, bytesRead, charBuffer, 0, flush: false);
+                    if (charsDecoded > 0)
+                    {
+                        messageBuffer.Append(charBuffer, 0, charsDecoded);
+                    }
 
                     string accumulated = messageBuffer.ToString();
                     int newlineIndex;
@@ -153,22 +209,41 @@ namespace WinFormsApp2.classes
             }
             catch (OperationCanceledException)
             {
-                // إيقاف طبيعي عند الضغط على Disconnect
+                // إيقاف طبيعي عند الضغط على Disconnect أو إغلاق التطبيق
+            }
+            catch (ObjectDisposedException)
+            {
+                // تم إغلاق الـ Stream أثناء التنظيف
             }
             catch (IOException ex)
             {
-                LogAdded?.Invoke($"[Network Error] Server disconnected unexpectedly: {ex.Message}");
+                if (!token.IsCancellationRequested)
+                    LogAdded?.Invoke($"[Network Error] Server disconnected unexpectedly: {ex.Message}");
             }
             catch (Exception ex)
             {
-                LogAdded?.Invoke($"[Receive Error] {ex.Message}");
+                if (!token.IsCancellationRequested)
+                    LogAdded?.Invoke($"[Receive Error] {ex.Message}");
             }
             finally
             {
                 if (!token.IsCancellationRequested)
                 {
-                    CleanupResources();
-                    ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                    await _connectionLock.WaitAsync();
+                    try
+                    {
+                        if (!token.IsCancellationRequested)
+                        {
+                            CleanupSocketsOnly();
+                            DisposeReceiveCts();
+                            _receiveLoopTask = null;
+                            ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                        }
+                    }
+                    finally
+                    {
+                        _connectionLock.Release();
+                    }
                 }
             }
         }
@@ -207,12 +282,14 @@ namespace WinFormsApp2.classes
                 StructuredMessageReceived?.Invoke(parsed);
         }
 
-        public Task DisconnectAsync(string reason = "Disconnected by user")
+        public async Task DisconnectAsync(string reason = "Disconnected by user")
         {
+            CancelPendingConnectAttempt();
+
+            await _connectionLock.WaitAsync();
             try
             {
-                _cts?.Cancel();
-                CleanupResources();
+                await CleanupConnectionInternalAsync();
                 ConnectionStatusChanged?.Invoke(false, "Disconnected");
                 LogAdded?.Invoke($"[Disconnected] {reason}.");
             }
@@ -220,11 +297,50 @@ namespace WinFormsApp2.classes
             {
                 LogAdded?.Invoke($"[Cleanup Error] {ex.Message}");
             }
-
-            return Task.CompletedTask;
+            finally
+            {
+                _connectionLock.Release();
+            }
         }
 
-        private void CleanupResources()
+        public async Task ReconnectAsync()
+        {
+            LogAdded?.Invoke($"[Reconnecting] Attempting to reconnect to {CurrentServerIP}:{CurrentPort}...");
+            await DisconnectAsync("Reconnecting");
+            await Task.Delay(500);
+            await ConnectAsync(CurrentServerIP, CurrentPort);
+        }
+
+        private void CancelPendingConnectAttempt()
+        {
+            lock (_connectCtsSync)
+            {
+                try { _pendingConnectCts?.Cancel(); } catch { }
+            }
+        }
+
+        private async Task CleanupConnectionInternalAsync()
+        {
+            try { _cts?.Cancel(); } catch { }
+
+            CleanupSocketsOnly();
+
+            Task? loopTask = _receiveLoopTask;
+            _receiveLoopTask = null;
+
+            if (loopTask != null && Task.CurrentId != loopTask.Id)
+            {
+                try
+                {
+                    await loopTask.WaitAsync(TimeSpan.FromSeconds(2));
+                }
+                catch { }
+            }
+
+            DisposeReceiveCts();
+        }
+
+        private void CleanupSocketsOnly()
         {
             try { _stream?.Close(); } catch { }
             try { _stream?.Dispose(); } catch { }
@@ -234,13 +350,11 @@ namespace WinFormsApp2.classes
             _stream = null;
             _client = null;
         }
-        public async Task ReconnectAsync()
-        {
-            LogAdded?.Invoke($"[Reconnecting] Attempting to reconnect to {CurrentServerIP}:{CurrentPort}...");
-            await DisconnectAsync("Reconnecting");
-            await Task.Delay(500);
-            await ConnectAsync(CurrentServerIP, CurrentPort);
-        }
 
+        private void DisposeReceiveCts()
+        {
+            try { _cts?.Dispose(); } catch { }
+            _cts = null;
+        }
     }
 }

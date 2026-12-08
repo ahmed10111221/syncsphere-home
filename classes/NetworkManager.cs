@@ -32,7 +32,10 @@ namespace WinFormsApp2.classes
         private NetworkManager() { }
 
         public Task ConnectAsync(string ip = "127.0.0.1", int port = 5000)
-            => Client.ConnectAsync(ip, port);
+             => Client.ConnectAsync(ip, port);
+
+        public Task ConnectAsync(string ip, int port, CancellationToken cancellationToken)
+            => Client.ConnectAsync(ip, port, cancellationToken);
 
         public Task DisconnectAsync()
             => Client.DisconnectAsync();
@@ -44,3 +47,4 @@ namespace WinFormsApp2.classes
             => Client.SendAsync(message);
     }
 }
+    

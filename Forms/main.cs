@@ -195,13 +195,13 @@ namespace WinFormsApp2
             base.OnFormClosing(e);
             if (e.Cancel)
                 return;
-            _ = ShutdownNetworkAsync();
-            if (backgroundShutdown is not null)
 
+            if (backgroundShutdown is not null)
             {
                 e.Cancel = e.CloseReason == CloseReason.UserClosing;
                 return;
             }
+
             Task stop = StopBackgroundServicesAsync();
             if (stop.IsCompletedSuccessfully || e.CloseReason != CloseReason.UserClosing)
                 return;
@@ -228,7 +228,8 @@ namespace WinFormsApp2
         {
             return Task.WhenAll(
                 StopEnergySimulator(),
-                StopAndDisposeAutomationEngineAsync());
+                StopAndDisposeAutomationEngineAsync(),
+                ShutdownNetworkAsync());
         }
 
         private Task StopEnergySimulator()
@@ -864,10 +865,7 @@ namespace WinFormsApp2
         private async Task ShutdownNetworkAsync()
         {
             NetworkManager.Instance.ConnectionStatusChanged -= OnNetworkStatusChanged;
-            if (NetworkManager.Instance.IsConnected)
-            {
-                await NetworkManager.Instance.DisconnectAsync();
-            }
+            await NetworkManager.Instance.DisconnectAsync();
         }
     }
 }
