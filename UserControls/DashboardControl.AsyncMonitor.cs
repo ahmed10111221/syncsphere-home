@@ -176,9 +176,9 @@ namespace Smarthome_.net9
             UiRoundHelper.ApplyRoundedRegion(btnDashboardCancelSync, WinFormsApp2.Controls.RoundedUIHelper.ButtonRadius);
         }
 
-        private void AttachDashboardAutomationObserver()
+        internal void AttachDashboardAutomationObserver()
         {
-            if (dashboardObservedEngine != null)
+            if (dashboardObservedEngine != null || IsDisposed || Disposing)
                 return;
 
             if (FindForm() is main parentForm && parentForm.CurrentAutomationEngine is { } engine)
@@ -186,6 +186,21 @@ namespace Smarthome_.net9
                 dashboardObservedEngine = engine;
                 dashboardObservedEngine.ActivityLogged += DashboardObservedEngine_ActivityLogged;
                 dashboardObservedEngine.StatusChanged += DashboardObservedEngine_StatusChanged;
+
+                var recent = engine.GetRecentActivities();
+                if (recent.Count > 0)
+                {
+                    SafeDashboardBeginInvoke(() =>
+                    {
+                        int start = Math.Max(0, recent.Count - 5);
+                        for (int i = start; i < recent.Count; i++)
+                        {
+                            var entry = recent[i];
+                            AppendDashboardFeed($"[{entry.Timestamp:HH:mm:ss}] [Worker #{entry.ThreadId}] {entry.Message}");
+                        }
+                    });
+                }
+
                 UpdateSyncStatsBanner();
             }
         }
@@ -248,7 +263,11 @@ namespace Smarthome_.net9
             if (dashboardObservedEngine != null)
             {
                 var snap = dashboardObservedEngine.GetSnapshot();
-                workerText = snap.IsRunning ? $"Thread #{snap.WorkerThreadId}" : "Stopped";
+                workerText = snap.IsRunning
+                    ? $"Thread #{snap.WorkerThreadId}"
+                    : snap.ActiveWorkerCount > 0
+                        ? $"Active ({snap.ActiveWorkerCount})"
+                        : "Stopped";
             }
 
             string lastTime = lastSync.HasValue ? $" · {lastSync.Value:HH:mm:ss}" : "";
@@ -288,6 +307,7 @@ namespace Smarthome_.net9
                 if (btnDashboardCancelSync != null && !btnDashboardCancelSync.IsDisposed)
                 {
                     btnDashboardCancelSync.Enabled = refreshing;
+                    btnDashboardCancelSync.Text = "Cancel";
                 }
             });
         }

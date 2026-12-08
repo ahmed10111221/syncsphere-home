@@ -13,8 +13,12 @@ namespace WinFormsApp2
         private AutomationEngine? connectedEngine;
         private bool ownsConnectedEngine;
         private CancellationTokenSource? batchCts;
+        private Task? pendingBatchCancelTask;
         private CancellationTokenSource? asyncLoadCts;
         private bool batchRunning;
+        private bool togglingWorker;
+        private int batchRunSequence;
+        private long lastAppliedSnapshotVersion = -1;
 
         private Button? btnJumpWorkerMonitor;
         private Panel? pnlWorkerMonitor;
@@ -341,15 +345,27 @@ namespace WinFormsApp2
 
         private void ApplyEngineSnapshot(AutomationEngineSnapshot snapshot, string statusMessage)
         {
+            if (snapshot.StateVersion > 0 && snapshot.StateVersion < lastAppliedSnapshotVersion)
+                return;
+
+            if (snapshot.StateVersion > 0)
+                lastAppliedSnapshotVersion = snapshot.StateVersion;
+
+            bool anyActive = snapshot.IsRunning || snapshot.ActiveWorkerCount > 0;
+
             if (lblWorkerThreadStatus != null && !lblWorkerThreadStatus.IsDisposed)
             {
                 string statePrefix = snapshot.IsRunning
                     ? $"Running (Thread #{snapshot.WorkerThreadId})"
-                    : "Stopped";
+                    : snapshot.ActiveWorkerCount > 0
+                        ? $"Active Workers ({snapshot.ActiveWorkerCount})"
+                        : "Stopped";
                 lblWorkerThreadStatus.Text = $"Worker Thread: {statePrefix} — {statusMessage}";
                 lblWorkerThreadStatus.ForeColor = snapshot.IsRunning
                     ? Color.LimeGreen
-                    : Color.Orange;
+                    : snapshot.ActiveWorkerCount > 0
+                        ? Color.FromArgb(56, 217, 245)
+                        : Color.Orange;
             }
 
             if (lblWorkerCounters != null && !lblWorkerCounters.IsDisposed)
@@ -364,43 +380,79 @@ namespace WinFormsApp2
                     $"Succeeded: {snapshot.TotalActionsSucceeded} | " +
                     $"Skipped: {snapshot.TotalActionsSkipped} | " +
                     $"Failed: {snapshot.TotalActionsFailed} | " +
+                    $"Workers: {snapshot.ActiveWorkerCount} | " +
                     $"Queue: {snapshot.PendingManualRuns}{lastCycle}";
             }
 
-            if (btnToggleWorker != null && !btnToggleWorker.IsDisposed)
+            if (!togglingWorker && btnToggleWorker != null && !btnToggleWorker.IsDisposed)
             {
-                btnToggleWorker.Text = snapshot.IsRunning ? "Stop Worker" : "Start Worker";
-                btnToggleWorker.BackColor = snapshot.IsRunning
+                btnToggleWorker.Enabled = true;
+                btnToggleWorker.Text = anyActive ? "Stop Worker" : "Start Worker";
+                btnToggleWorker.BackColor = anyActive
                     ? Color.FromArgb(165, 45, 75)
                     : Color.FromArgb(46, 160, 95);
             }
         }
 
-        private void BtnToggleWorker_Click(object? sender, EventArgs e)
+        private async void BtnToggleWorker_Click(object? sender, EventArgs e)
         {
+            if (togglingWorker || IsDisposed || Disposing)
+                return;
+
             AttachToAutomationEngine();
             if (connectedEngine == null)
                 return;
 
-            if (connectedEngine.IsRunning)
+            togglingWorker = true;
+            bool stopping = connectedEngine.HasActiveWorkers;
+
+            if (btnToggleWorker != null && !btnToggleWorker.IsDisposed)
             {
-                connectedEngine.Stop();
+                btnToggleWorker.Enabled = false;
+                btnToggleWorker.Text = stopping ? "Stopping..." : "Starting...";
             }
-            else
+
+            try
             {
-                if (!UserSession.IsLoggedIn)
+                if (stopping)
                 {
-                    MessageBox.Show("Please log in first to start the background worker.", "Automation Worker",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
+                    // Cancel any in-flight batch UI token too so all active workers stop together.
+                    CancellationTokenSource? activeBatchCts = batchCts;
+                    if (activeBatchCts != null)
+                    {
+                        try
+                        {
+                            if (!activeBatchCts.IsCancellationRequested)
+                                pendingBatchCancelTask = activeBatchCts.CancelAsync();
+                        }
+                        catch (ObjectDisposedException) { }
+                    }
+
+                    await connectedEngine.StopAsync();
                 }
+                else
+                {
+                    if (!UserSession.IsLoggedIn)
+                    {
+                        MessageBox.Show("Please log in first to start the background worker.", "Automation Worker",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
 
-                connectedEngine.Start();
+                    connectedEngine.Start();
+                }
             }
-
-            ApplyEngineSnapshot(connectedEngine.GetSnapshot(), connectedEngine.IsRunning
-                ? $"Running on Worker Thread #{connectedEngine.GetSnapshot().WorkerThreadId}"
-                : "Stopped by user");
+            finally
+            {
+                togglingWorker = false;
+                if (!IsDisposed && !Disposing && connectedEngine != null)
+                {
+                    AutomationEngineSnapshot snap = connectedEngine.GetSnapshot();
+                    ApplyEngineSnapshot(snap, snap.IsRunning
+                        ? $"Running on Worker Thread #{snap.WorkerThreadId}"
+                        : "Stopped by user");
+                }
+            }
         }
 
         private void RunSingleRoutineInBackground(int routineID, string routineName)
@@ -439,9 +491,11 @@ namespace WinFormsApp2
             if (connectedEngine == null)
                 return;
 
-            batchCts?.Dispose();
-            batchCts = new CancellationTokenSource();
-            CancellationToken token = batchCts.Token;
+            CancellationTokenSource currentBatchCts = new CancellationTokenSource();
+            batchCts = currentBatchCts;
+            pendingBatchCancelTask = null;
+            int runId = ++batchRunSequence;
+            CancellationToken token = currentBatchCts.Token;
 
             SetBatchRunningState(true);
             UpdateUiSync(() =>
@@ -457,11 +511,14 @@ namespace WinFormsApp2
 
             IProgress<AutomationBatchProgress> progress = new Progress<AutomationBatchProgress>(p =>
             {
-                if (IsDisposed || Disposing)
+                if (IsDisposed || Disposing || !batchRunning || runId != batchRunSequence)
                     return;
 
                 UpdateUiSync(() =>
                 {
+                    if (!batchRunning || runId != batchRunSequence)
+                        return;
+
                     int pct = Math.Clamp(p.Percentage, 0, 100);
                     if (pbAutomationBatch != null) pbAutomationBatch.Value = pct;
                     if (lblBatchPercent != null) lblBatchPercent.Text = $"{pct}%";
@@ -485,8 +542,11 @@ namespace WinFormsApp2
                 if (IsDisposed || Disposing)
                     return;
 
+                batchRunSequence++;
                 UpdateUiSync(() =>
                 {
+                    if (pbAutomationBatch != null) pbAutomationBatch.Value = 100;
+                    if (lblBatchPercent != null) lblBatchPercent.Text = "100%";
                     if (lblBatchStatus != null)
                     {
                         lblBatchStatus.Text =
@@ -500,6 +560,7 @@ namespace WinFormsApp2
             }
             catch (OperationCanceledException)
             {
+                batchRunSequence++;
                 if (!IsDisposed && !Disposing)
                 {
                     UpdateUiSync(() =>
@@ -516,10 +577,13 @@ namespace WinFormsApp2
             }
             catch (Exception ex)
             {
+                batchRunSequence++;
                 if (!IsDisposed && !Disposing)
                 {
                     UpdateUiSync(() =>
                     {
+                        if (pbAutomationBatch != null) pbAutomationBatch.Value = 0;
+                        if (lblBatchPercent != null) lblBatchPercent.Text = "0%";
                         if (lblBatchStatus != null)
                         {
                             lblBatchStatus.Text = $"Batch Status: Failed — {ex.Message}";
@@ -536,26 +600,54 @@ namespace WinFormsApp2
             }
             finally
             {
-                batchCts?.Dispose();
-                batchCts = null;
+                if (pendingBatchCancelTask != null)
+                {
+                    try { await pendingBatchCancelTask; } catch { }
+                    pendingBatchCancelTask = null;
+                }
+
+                if (ReferenceEquals(batchCts, currentBatchCts))
+                    batchCts = null;
+
+                currentBatchCts.Dispose();
 
                 if (!IsDisposed && !Disposing)
+                {
                     SetBatchRunningState(false);
+                    if (connectedEngine != null)
+                    {
+                        var snap = connectedEngine.GetSnapshot();
+                        ApplyEngineSnapshot(snap, snap.IsRunning
+                            ? $"Running on Worker Thread #{snap.WorkerThreadId}"
+                            : "Worker Stopped");
+                    }
+                }
             }
         }
 
         private void BtnCancelBatch_Click(object? sender, EventArgs e)
         {
-            if (batchCts == null || batchCts.IsCancellationRequested)
+            CancellationTokenSource? cts = batchCts;
+            if (cts == null)
                 return;
 
-            if (btnCancelBatch != null)
+            try
             {
-                btnCancelBatch.Enabled = false;
-                btnCancelBatch.Text = "Cancelling...";
-            }
+                if (cts.IsCancellationRequested)
+                    return;
 
-            batchCts.Cancel();
+                if (btnCancelBatch != null)
+                {
+                    btnCancelBatch.Enabled = false;
+                    btnCancelBatch.Text = "Cancelling...";
+                }
+
+                pendingBatchCancelTask = cts.CancelAsync();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already completed and disposed.
+            }
         }
 
         private void SetBatchRunningState(bool running)
@@ -582,10 +674,16 @@ namespace WinFormsApp2
             if (IsDisposed || Disposing || !UserSession.IsLoggedIn)
                 return;
 
-            asyncLoadCts?.Cancel();
-            asyncLoadCts?.Dispose();
-            asyncLoadCts = new CancellationTokenSource();
-            CancellationToken token = asyncLoadCts.Token;
+            CancellationTokenSource? previousLoadCts = asyncLoadCts;
+            if (previousLoadCts != null)
+            {
+                try { previousLoadCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+
+            CancellationTokenSource currentLoadCts = new CancellationTokenSource();
+            asyncLoadCts = currentLoadCts;
+            CancellationToken token = currentLoadCts.Token;
 
             if (btnAsyncReload != null && !btnAsyncReload.IsDisposed)
             {
@@ -614,6 +712,11 @@ namespace WinFormsApp2
             }
             finally
             {
+                if (ReferenceEquals(asyncLoadCts, currentLoadCts))
+                    asyncLoadCts = null;
+
+                currentLoadCts.Dispose();
+
                 if (!IsDisposed && !Disposing && btnAsyncReload != null && !btnAsyncReload.IsDisposed)
                 {
                     btnAsyncReload.Enabled = true;
@@ -681,21 +784,27 @@ namespace WinFormsApp2
 
         private void DisposeBackgroundWorkerUI()
         {
-            try
-            {
-                batchCts?.Cancel();
-            }
-            catch (ObjectDisposedException) { }
-            batchCts?.Dispose();
-            batchCts = null;
+            batchRunSequence++;
 
-            try
+            CancellationTokenSource? activeBatchCts = batchCts;
+            if (activeBatchCts != null)
             {
-                asyncLoadCts?.Cancel();
+                try
+                {
+                    activeBatchCts.Cancel();
+                }
+                catch (ObjectDisposedException) { }
             }
-            catch (ObjectDisposedException) { }
-            asyncLoadCts?.Dispose();
-            asyncLoadCts = null;
+
+            CancellationTokenSource? activeLoadCts = asyncLoadCts;
+            if (activeLoadCts != null)
+            {
+                try
+                {
+                    activeLoadCts.Cancel();
+                }
+                catch (ObjectDisposedException) { }
+            }
 
             if (connectedEngine != null)
             {

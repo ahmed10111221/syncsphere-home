@@ -113,13 +113,17 @@ namespace Smarthome_.net9
             _ = LoadDeviceOverviewAsync(silentOnError: false, CancellationToken.None);
         }
 
-        private async Task LoadDeviceOverviewAsync(bool silentOnError, CancellationToken cancellationToken)
+        private async Task LoadDeviceOverviewAsync(
+            bool silentOnError,
+            CancellationToken cancellationToken,
+            bool propagateErrors = false)
         {
             if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
                 return;
 
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int userId = UserSession.UserID;
 
                 using DataTable dt =
@@ -176,6 +180,8 @@ namespace Smarthome_.net9
                     new SqlParameter("@UserID", userId)
                 ).ConfigureAwait(false);
 
+                cancellationToken.ThrowIfCancellationRequested();
+
                 if (IsDisposed || Disposing || userId != UserSession.UserID)
                     return;
 
@@ -197,6 +203,12 @@ namespace Smarthome_.net9
                     uiSnapshot = dashboardDevices.Copy();
                 }
 
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    uiSnapshot.Dispose();
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
                 SafeDashboardInvoke(() =>
                 {
                     using (uiSnapshot)
@@ -206,17 +218,46 @@ namespace Smarthome_.net9
                     }
                 });
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
             {
-                // Cancelled cleanly during shutdown or new refresh.
+                if (propagateErrors)
+                {
+                    if (ex is OperationCanceledException)
+                        throw;
+                    throw new OperationCanceledException("Devices sync cancelled.", ex, cancellationToken);
+                }
             }
             catch (Exception ex)
             {
-                if (silentOnError || isRefreshingDashboard)
+                System.Diagnostics.Debug.WriteLine($"Could not refresh dashboard devices. {ex}");
+
+                if (propagateErrors)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Could not refresh dashboard devices. {ex}");
-                    return;
+                    if (!silentOnError)
+                    {
+                        lock (dashboardStateLock)
+                        {
+                            if (!dashboardDisposed)
+                                dashboardDevices.Reset();
+                            cachedTotalDevices = 0;
+                            cachedActiveDevices = 0;
+                        }
+
+                        SafeDashboardBeginInvoke(() =>
+                        {
+                            lblnodevices.Text = "Unavailable";
+                            lblonn.Text = "N/A";
+                            lblonn2.Text = "N/A";
+                            lblonn3.Text = "N/A";
+                            tableLayoutPanel1.Visible = false;
+                        });
+                    }
+
+                    throw;
                 }
+
+                if (silentOnError)
+                    return;
 
                 lock (dashboardStateLock)
                 {
@@ -600,6 +641,9 @@ namespace Smarthome_.net9
                             newStatus ? "Device Turned On" : "Device Turned Off",
                             $"{deviceName} was turned " + (newStatus ? "ON." : "OFF."),
                             "Device"));
+
+                    SafeDashboardBeginInvoke(() =>
+                        AppendDashboardFeed($"[{DateTime.Now:HH:mm:ss}] {deviceName} turned {(newStatus ? "ON" : "OFF")}."));
                 }
 
                 if (!IsDisposed && !Disposing)
@@ -731,13 +775,17 @@ namespace Smarthome_.net9
             _ = LoadEnergyUsageAsync(silentOnError: false, CancellationToken.None);
         }
 
-        private async Task LoadEnergyUsageAsync(bool silentOnError, CancellationToken cancellationToken)
+        private async Task LoadEnergyUsageAsync(
+            bool silentOnError,
+            CancellationToken cancellationToken,
+            bool propagateErrors = false)
         {
             if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
                 return;
 
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int userId = UserSession.UserID;
 
                 using DataTable dt =
@@ -779,6 +827,8 @@ namespace Smarthome_.net9
                     cancellationToken,
                     new SqlParameter("@UserID", userId)
                 ).ConfigureAwait(false);
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (IsDisposed || Disposing || userId != UserSession.UserID)
                     return;
@@ -829,6 +879,8 @@ namespace Smarthome_.net9
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
+
                 SafeDashboardInvoke(() =>
                 {
                     SetText(lblCLOCK, $"{todayEnergy:0.00##} kWh");
@@ -857,17 +909,36 @@ namespace Smarthome_.net9
                     SetEnergySeries(nextValues);
                 });
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
             {
-                // Cancelled cleanly during shutdown or new refresh.
+                if (propagateErrors)
+                {
+                    if (ex is OperationCanceledException)
+                        throw;
+                    throw new OperationCanceledException("Energy sync cancelled.", ex, cancellationToken);
+                }
             }
             catch (Exception ex)
             {
-                if (silentOnError || isRefreshingDashboard)
+                System.Diagnostics.Debug.WriteLine($"Could not refresh dashboard energy. {ex}");
+
+                if (propagateErrors)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Could not refresh dashboard energy. {ex}");
-                    return;
+                    if (!silentOnError)
+                    {
+                        SafeDashboardBeginInvoke(() =>
+                        {
+                            SetEnergySeries(new float[12]);
+                            SetText(lblCLOCK, "N/A");
+                            SetLabel(lblenergychange, "Data unavailable", Color.Silver);
+                        });
+                    }
+
+                    throw;
                 }
+
+                if (silentOnError)
+                    return;
 
                 SafeDashboardBeginInvoke(() =>
                 {
