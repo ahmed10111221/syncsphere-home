@@ -40,23 +40,14 @@ internal sealed class SqlSecurityRepository
         )
         """;
 
-    internal SecuritySnapshot Load(bool includeDetails = true) => LoadForUser(CurrentUser(), includeDetails);
-
-    internal SecuritySnapshot LoadForUser(int userId, bool includeDetails = true)
-    {
-        using var alarmRows = Query(userId, OwnedEvents + """
+    private const string AlarmSql = OwnedEvents + """
             SELECT S.IsArmed, S.AutoSimulateEvents, CAST(CASE WHEN EXISTS (
                 SELECT 1 FROM OwnedEvents E WHERE E.EventType = 'AlarmTriggered' AND E.EventTime >= S.UpdatedAt
             ) THEN 1 ELSE 0 END AS bit) AS Triggered
             FROM dbo.SecuritySettings S WHERE S.UserID = @UserID;
-            """);
-        var row = alarmRows.AsEnumerable().FirstOrDefault();
-        var alarm = new SecurityAlarm(
-            row?.Field<bool>("IsArmed") != true ? AlarmState.Disarmed :
-                row.Field<bool>("Triggered") ? AlarmState.Triggered : AlarmState.Armed,
-            row?.Field<bool>("AutoSimulateEvents") == true);
+            """;
 
-        using var zoneRows = Query(userId, OwnedEvents + """
+    private const string ZonesSql = OwnedEvents + """
             SELECT Z.ZoneID, R.RoomName, Z.Description, Z.IsSecure,
                 Door.EventDescription AS DoorText, Door.EventTime AS DoorTime, Door.EventType AS DoorType,
                 Motion.EventDescription AS MotionText, Motion.EventTime AS MotionTime, Motion.EventType AS MotionType
@@ -74,8 +65,96 @@ internal sealed class SqlSecurityRepository
             ) Motion
             WHERE R.UserID = @UserID
             ORDER BY R.RoomName, Z.ZoneID;
-            """);
-        var zones = zoneRows.AsEnumerable().Select(z =>
+            """;
+
+    private const string CamerasSql = $"""
+            SELECT D.DeviceID, Z.ZoneID, D.DeviceName, R.RoomName, D.IsOn, D.IsOnline
+            FROM dbo.Devices D
+            JOIN dbo.Rooms R ON R.RoomID = D.RoomID
+            LEFT JOIN dbo.SecurityZones Z ON Z.RoomID = D.RoomID
+            WHERE R.UserID = @UserID AND {CameraPredicate}
+            ORDER BY R.RoomName, D.DeviceName, D.DeviceID;
+            """;
+
+    private const string EventsSql = OwnedEvents + """
+            SELECT TOP (200) EventID, EventTime, RoomName, EventType, EventDescription, Severity,
+                COUNT(*) OVER () AS Total,
+                COUNT(CASE WHEN CAST(EventTime AS date) = CAST(SYSDATETIME() AS date) THEN 1 END) OVER () AS Today,
+                COUNT(CASE WHEN CAST(EventTime AS date) = CAST(SYSDATETIME() AS date)
+                    AND Severity IN ('Warning', 'Critical') THEN 1 END) OVER () AS Alerts
+            FROM OwnedEvents ORDER BY EventTime DESC, EventID DESC;
+            """;
+
+    internal SecuritySnapshot Load(bool includeDetails = true) => LoadForUser(CurrentUser(), includeDetails);
+
+    internal Task<SecuritySnapshot> LoadAsync(bool includeDetails = true, CancellationToken cancellationToken = default) =>
+        LoadForUserAsync(CurrentUser(), includeDetails, cancellationToken);
+
+    internal SecuritySnapshot LoadForUser(int userId, bool includeDetails = true)
+    {
+        using var alarmRows = Query(userId, AlarmSql);
+        var alarm = ParseAlarm(alarmRows);
+
+        using var zoneRows = Query(userId, ZonesSql);
+        var zones = ParseZones(zoneRows);
+
+        using var cameraRows = Query(userId, CamerasSql);
+        var cameras = ParseCameras(cameraRows);
+
+        if (!includeDetails)
+            return new SecuritySnapshot(alarm, zones, cameras, [], 0, 0, 0, null);
+
+        using var events = Query(userId, EventsSql);
+        var history = ParseHistory(events);
+
+        using var healthRows = Query(userId, LatestHealth);
+        var health = ParseHealth(healthRows);
+
+        var totals = events.AsEnumerable().FirstOrDefault();
+        return new SecuritySnapshot(alarm, zones, cameras, history, totals?.Field<int>("Total") ?? 0,
+            totals?.Field<int>("Today") ?? 0, totals?.Field<int>("Alerts") ?? 0, health);
+    }
+
+    internal async Task<SecuritySnapshot> LoadForUserAsync(int userId, bool includeDetails = true,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using var alarmRows = await QueryAsync(userId, AlarmSql, cancellationToken).ConfigureAwait(false);
+        var alarm = ParseAlarm(alarmRows);
+
+        using var zoneRows = await QueryAsync(userId, ZonesSql, cancellationToken).ConfigureAwait(false);
+        var zones = ParseZones(zoneRows);
+
+        using var cameraRows = await QueryAsync(userId, CamerasSql, cancellationToken).ConfigureAwait(false);
+        var cameras = ParseCameras(cameraRows);
+
+        if (!includeDetails)
+            return new SecuritySnapshot(alarm, zones, cameras, [], 0, 0, 0, null);
+
+        using var events = await QueryAsync(userId, EventsSql, cancellationToken).ConfigureAwait(false);
+        var history = ParseHistory(events);
+
+        using var healthRows = await QueryAsync(userId, LatestHealth, cancellationToken).ConfigureAwait(false);
+        var health = ParseHealth(healthRows);
+
+        var totals = events.AsEnumerable().FirstOrDefault();
+        return new SecuritySnapshot(alarm, zones, cameras, history, totals?.Field<int>("Total") ?? 0,
+            totals?.Field<int>("Today") ?? 0, totals?.Field<int>("Alerts") ?? 0, health);
+    }
+
+    private static SecurityAlarm ParseAlarm(DataTable alarmRows)
+    {
+        var row = alarmRows.AsEnumerable().FirstOrDefault();
+        return new SecurityAlarm(
+            row?.Field<bool>("IsArmed") != true ? AlarmState.Disarmed :
+                row.Field<bool>("Triggered") ? AlarmState.Triggered : AlarmState.Armed,
+            row?.Field<bool>("AutoSimulateEvents") == true);
+    }
+
+    private static List<SecurityZone> ParseZones(DataTable zoneRows)
+    {
+        return zoneRows.AsEnumerable().Select(z =>
         {
             string? doorText = z.Field<string>("DoorText");
             string? motionText = z.Field<string>("MotionText");
@@ -87,31 +166,18 @@ internal sealed class SqlSecurityRepository
                 Description(motionText).Equals("Motion detected", StringComparison.OrdinalIgnoreCase)
                     ? z.Field<DateTime?>("MotionTime") : null, IsSimulated(motionText));
         }).ToList();
+    }
 
-        using var cameraRows = Query(userId, $"""
-            SELECT D.DeviceID, Z.ZoneID, D.DeviceName, R.RoomName, D.IsOn, D.IsOnline
-            FROM dbo.Devices D
-            JOIN dbo.Rooms R ON R.RoomID = D.RoomID
-            LEFT JOIN dbo.SecurityZones Z ON Z.RoomID = D.RoomID
-            WHERE R.UserID = @UserID AND {CameraPredicate}
-            ORDER BY R.RoomName, D.DeviceName, D.DeviceID;
-            """);
-        var cameras = cameraRows.AsEnumerable().Select(camera => new SecurityCamera(
+    private static List<SecurityCamera> ParseCameras(DataTable cameraRows)
+    {
+        return cameraRows.AsEnumerable().Select(camera => new SecurityCamera(
             camera.Field<int>("DeviceID"), camera.Field<int?>("ZoneID"), camera.Field<string>("DeviceName")!,
             camera.Field<string>("RoomName")!, camera.Field<bool>("IsOn"), camera.Field<bool>("IsOnline"))).ToList();
+    }
 
-        if (!includeDetails)
-            return new SecuritySnapshot(alarm, zones, cameras, [], 0, 0, 0, null);
-
-        using var events = Query(userId, OwnedEvents + """
-            SELECT TOP (200) EventID, EventTime, RoomName, EventType, EventDescription, Severity,
-                COUNT(*) OVER () AS Total,
-                COUNT(CASE WHEN CAST(EventTime AS date) = CAST(SYSDATETIME() AS date) THEN 1 END) OVER () AS Today,
-                COUNT(CASE WHEN CAST(EventTime AS date) = CAST(SYSDATETIME() AS date)
-                    AND Severity IN ('Warning', 'Critical') THEN 1 END) OVER () AS Alerts
-            FROM OwnedEvents ORDER BY EventTime DESC, EventID DESC;
-            """);
-        var history = events.AsEnumerable().Select(item =>
+    private static List<SecurityHistory> ParseHistory(DataTable events)
+    {
+        return events.AsEnumerable().Select(item =>
         {
             string type = item.Field<string>("EventType")!;
             string? description = item.Field<string>("EventDescription");
@@ -119,15 +185,13 @@ internal sealed class SqlSecurityRepository
                 type is "AlarmArmed" or "AlarmDisarmed" ? "System" : item.Field<string>("RoomName")!,
                 type, Description(description), item.Field<string>("Severity")!, IsSimulated(description));
         }).ToList();
+    }
 
-        using var healthRows = Query(userId, LatestHealth);
-        var health = healthRows.AsEnumerable().Select(h => new SecurityHealth(h.Field<decimal>("SystemIntegrity"),
+    private static SecurityHealth? ParseHealth(DataTable healthRows)
+    {
+        return healthRows.AsEnumerable().Select(h => new SecurityHealth(h.Field<decimal>("SystemIntegrity"),
             h.Field<decimal>("PowerReserve"), h.Field<int>("NetworkStrength"), h.Field<bool>("IsFirewallActive"),
             h.Field<DateTime>("ReadingTime"))).FirstOrDefault();
-
-        var totals = events.AsEnumerable().FirstOrDefault();
-        return new SecuritySnapshot(alarm, zones, cameras, history, totals?.Field<int>("Total") ?? 0,
-            totals?.Field<int>("Today") ?? 0, totals?.Field<int>("Alerts") ?? 0, health);
     }
 
     internal async Task<SecurityDiagnostic?> RunDiagnosticsAsync(CancellationToken cancellationToken)
@@ -301,6 +365,9 @@ internal sealed class SqlSecurityRepository
         new("@AlarmDescription", SqlDbType.NVarChar, 250) { Value = SimulationPrefix + "Alarm triggered" });
 
     private static DataTable Query(int userId, string sql) => DatabaseHelper.ExecuteQuery(sql, Int("@UserID", userId));
+
+    private static Task<DataTable> QueryAsync(int userId, string sql, CancellationToken cancellationToken) =>
+        DatabaseHelper.ExecuteQueryAsync(sql, cancellationToken, Int("@UserID", userId));
 
     private static void Write(string sql, params SqlParameter[] parameters)
     {

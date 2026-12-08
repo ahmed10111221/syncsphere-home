@@ -18,7 +18,10 @@ namespace Smarthome_.net9
             _ = LoadIndoorClimateAsync(silentOnError: false, CancellationToken.None);
         }
 
-        private async Task LoadIndoorClimateAsync(bool silentOnError, CancellationToken cancellationToken)
+        private async Task LoadIndoorClimateAsync(
+            bool silentOnError,
+            CancellationToken cancellationToken,
+            bool propagateErrors = false)
         {
             if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
             {
@@ -28,6 +31,7 @@ namespace Smarthome_.net9
 
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int userId = UserSession.UserID;
 
                 string query = @"
@@ -50,6 +54,8 @@ namespace Smarthome_.net9
                     query,
                     cancellationToken,
                     new SqlParameter("@UserID", userId)).ConfigureAwait(false);
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (IsDisposed || Disposing || userId != UserSession.UserID)
                     return;
@@ -78,17 +84,30 @@ namespace Smarthome_.net9
                     SetClimateTemperature(temperature);
                 });
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
             {
-                // Cancelled cleanly during shutdown or new refresh.
+                if (propagateErrors)
+                {
+                    if (ex is OperationCanceledException)
+                        throw;
+                    throw new OperationCanceledException("Climate sync cancelled.", ex, cancellationToken);
+                }
             }
             catch (Exception ex)
             {
-                if (silentOnError || isRefreshingDashboard)
+                System.Diagnostics.Debug.WriteLine($"Could not refresh indoor climate. {ex}");
+
+                if (propagateErrors)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Could not refresh indoor climate. {ex}");
-                    return;
+                    if (!silentOnError)
+                    {
+                        SafeDashboardBeginInvoke(ResetIndoorClimate);
+                    }
+                    throw;
                 }
+
+                if (silentOnError)
+                    return;
 
                 SafeDashboardBeginInvoke(() =>
                 {

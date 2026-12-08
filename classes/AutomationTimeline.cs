@@ -202,28 +202,34 @@ namespace WinFormsApp2.classes
             if (IsDisposed || Disposing)
                 return;
 
-            loadCts?.Cancel();
-            loadCts?.Dispose();
-            loadCts = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
-            CancellationToken token = loadCts.Token;
+            CancellationTokenSource? previousCts = loadCts;
+            if (previousCts != null)
+            {
+                try { previousCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+
+            CancellationTokenSource currentCts = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
+            loadCts = currentCts;
+            CancellationToken token = currentCts.Token;
 
             DateTime today = DateTime.Today;
             loadedDate = today;
 
-            if (!UserSession.IsLoggedIn)
-            {
-                lock (schedulesLock)
-                {
-                    schedules.Clear();
-                    loadError = "";
-                }
-
-                SafeInvalidate();
-                return;
-            }
-
             try
             {
+                if (!UserSession.IsLoggedIn)
+                {
+                    lock (schedulesLock)
+                    {
+                        schedules.Clear();
+                        loadError = "";
+                    }
+
+                    SafeInvalidate();
+                    return;
+                }
+
                 int userId = UserSession.UserID;
                 int dayOfWeek = (int)today.DayOfWeek;
 
@@ -271,6 +277,13 @@ namespace WinFormsApp2.classes
                 }
 
                 System.Diagnostics.Debug.WriteLine(ex.ToString());
+            }
+            finally
+            {
+                if (ReferenceEquals(loadCts, currentCts))
+                    loadCts = null;
+
+                currentCts.Dispose();
             }
 
             SafeInvalidate();
@@ -987,14 +1000,15 @@ namespace WinFormsApp2.classes
         {
             if (disposing)
             {
-                try
+                CancellationTokenSource? activeCts = loadCts;
+                if (activeCts != null)
                 {
-                    loadCts?.Cancel();
+                    try
+                    {
+                        activeCts.Cancel();
+                    }
+                    catch (ObjectDisposedException) { }
                 }
-                catch (ObjectDisposedException) { }
-
-                loadCts?.Dispose();
-                loadCts = null;
 
                 clock.Stop();
 

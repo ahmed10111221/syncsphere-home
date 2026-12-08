@@ -32,7 +32,7 @@ namespace WinFormsApp2
 
         private bool automationEngineDisposed = false;
         private EnergyConsumptionSimulator? energySimulator;
-        private Task? energyShutdown;
+        private Task? backgroundShutdown;
         private int pendingEnergyRefresh;
 
 
@@ -45,7 +45,11 @@ namespace WinFormsApp2
             InitializeComponent();
             ConfigureShellLayout();
             WinFormsApp2.Controls.RoundedUIHelper.ApplyToForm(this);
-            Disposed += (_, _) => _ = StopEnergySimulator();
+            Disposed += (_, _) =>
+            {
+                _ = StopEnergySimulator();
+                DisposeAutomationEngine();
+            };
 
             this.Text =
                 "Smart Home - " + UserSession.FullName;
@@ -138,6 +142,10 @@ namespace WinFormsApp2
             InitializeNotificationBadge();
             _ = InitializeNetworkConnectionAsync();
             InitializeAutomationEngine();
+            if (pnlMainArea.Controls.Cast<Control>().FirstOrDefault() is Smarthome_.net9.dashboard activeHome)
+            {
+                activeHome.AttachDashboardAutomationObserver();
+            }
             if (UserSession.IsLoggedIn && energySimulator is null)
             {
                 energySimulator = new EnergyConsumptionSimulator(UserSession.UserID);
@@ -188,31 +196,39 @@ namespace WinFormsApp2
             if (e.Cancel)
                 return;
             _ = ShutdownNetworkAsync();
-            if (energyShutdown is not null)
+            if (backgroundShutdown is not null)
+
             {
                 e.Cancel = e.CloseReason == CloseReason.UserClosing;
                 return;
             }
-            Task stop = StopEnergySimulator();
+            Task stop = StopBackgroundServicesAsync();
             if (stop.IsCompletedSuccessfully || e.CloseReason != CloseReason.UserClosing)
                 return;
 
             e.Cancel = true;
-            energyShutdown = stop;
+            backgroundShutdown = stop;
             try
             {
                 await stop;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Energy simulator shutdown failed. {ex}");
+                System.Diagnostics.Debug.WriteLine($"Background services shutdown failed. {ex}");
             }
             finally
             {
-                energyShutdown = null;
+                backgroundShutdown = null;
                 if (!IsDisposed)
                     Close();
             }
+        }
+
+        private Task StopBackgroundServicesAsync()
+        {
+            return Task.WhenAll(
+                StopEnergySimulator(),
+                StopAndDisposeAutomationEngineAsync());
         }
 
         private Task StopEnergySimulator()
@@ -223,6 +239,26 @@ namespace WinFormsApp2
             energySimulator = null;
             simulator.ReadingsRecorded -= OnEnergyReadingsRecorded;
             return simulator.StopAsync();
+        }
+
+        private async Task StopAndDisposeAutomationEngineAsync()
+        {
+            AutomationEngine? engine = automationEngine;
+            if (engine == null || automationEngineDisposed)
+                return;
+
+            automationEngineDisposed = true;
+            automationEngine = null;
+            engine.AutomationExecuted -= AutomationEngine_AutomationExecuted;
+
+            try
+            {
+                await engine.StopAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                engine.Dispose();
+            }
         }
 
 
@@ -319,6 +355,7 @@ namespace WinFormsApp2
         protected override void OnFormClosed(
             FormClosedEventArgs e)
         {
+            ClearMainArea();
             DisposeAutomationEngine();
             NetworkManager.Instance.ConnectionStatusChanged -= OnNetworkStatusChanged;
             base.OnFormClosed(e);

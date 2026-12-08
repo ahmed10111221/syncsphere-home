@@ -16,7 +16,10 @@ namespace Smarthome_.net9
             _ = LoadSecurityStatusAsync(silentOnError: false, CancellationToken.None);
         }
 
-        private async Task LoadSecurityStatusAsync(bool silentOnError, CancellationToken cancellationToken)
+        private async Task LoadSecurityStatusAsync(
+            bool silentOnError,
+            CancellationToken cancellationToken,
+            bool propagateErrors = false)
         {
             if (!UserSession.IsLoggedIn || IsDisposed || Disposing)
             {
@@ -26,15 +29,14 @@ namespace Smarthome_.net9
 
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int userId = UserSession.UserID;
 
-                var security = await Task.Run(
-                    () =>
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        return new SqlSecurityRepository().Load(includeDetails: false);
-                    },
-                    cancellationToken).ConfigureAwait(false);
+                var security = await new SqlSecurityRepository()
+                    .LoadForUserAsync(userId, includeDetails: false, cancellationToken)
+                    .ConfigureAwait(false);
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (IsDisposed || Disposing || userId != UserSession.UserID)
                     return;
@@ -90,13 +92,20 @@ namespace Smarthome_.net9
                     }
                 });
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
             {
-                // Cancelled cleanly during shutdown or new refresh.
+                if (propagateErrors)
+                {
+                    if (ex is OperationCanceledException)
+                        throw;
+                    throw new OperationCanceledException("Security sync cancelled.", ex, cancellationToken);
+                }
             }
-            catch (SqlException ex)
+            catch (Exception ex)
             {
-                if (!silentOnError && !isRefreshingDashboard)
+                System.Diagnostics.Debug.WriteLine($"Could not refresh security status. {ex}");
+
+                if (!silentOnError)
                 {
                     SafeDashboardBeginInvoke(() =>
                     {
@@ -105,7 +114,8 @@ namespace Smarthome_.net9
                     });
                 }
 
-                System.Diagnostics.Debug.WriteLine(ex);
+                if (propagateErrors)
+                    throw;
             }
         }
 

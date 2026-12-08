@@ -18,7 +18,9 @@ namespace WinFormsApp2.classes
         int TotalActionsFailed,
         int PendingManualRuns,
         string ActiveRoutineName,
-        DateTime? LastCycleTime);
+        DateTime? LastCycleTime,
+        int ActiveWorkerCount = 0,
+        long StateVersion = 0);
 
     public sealed record AutomationActivityEntry(
         DateTime Timestamp,
@@ -76,15 +78,21 @@ namespace WinFormsApp2.classes
         private readonly AutoResetEvent wakeSignal = new(false);
         private readonly List<AutomationActivityEntry> recentActivities = new();
         private readonly Queue<ManualRoutineRequest> manualQueue = new();
+        private readonly List<Thread> activeWorkerThreads = new();
+        private readonly List<Task> activeBatchTasks = new();
 
         private Thread? workerThread;
+        private CancellationTokenSource? activeWorkCts;
         private CancellationTokenSource? workerCts;
+        private Task? pendingStopCleanupTask;
         private bool isEngineRunning;
         private bool isDisposed;
         private DateTime lastCheck;
 
         // Shared counters protected exclusively via lock(stateLock)
         private int workerThreadId;
+        private int activeWorkerCount;
+        private long stateVersion;
         private int totalCyclesCompleted;
         private int totalRoutinesExecuted;
         private int totalActionsSucceeded;
@@ -135,7 +143,20 @@ namespace WinFormsApp2.classes
                     totalActionsFailed,
                     manualQueue.Count,
                     activeRoutineName,
-                    lastCycleTime);
+                    lastCycleTime,
+                    activeWorkerCount,
+                    stateVersion);
+            }
+        }
+
+        public bool HasActiveWorkers
+        {
+            get
+            {
+                lock (stateLock)
+                {
+                    return isEngineRunning || activeWorkerCount > 0;
+                }
             }
         }
 
@@ -147,13 +168,40 @@ namespace WinFormsApp2.classes
             }
         }
 
+        private CancellationToken EnsureActiveWorkTokenLocked()
+        {
+            if (activeWorkCts == null || activeWorkCts.IsCancellationRequested)
+            {
+                activeWorkCts = new CancellationTokenSource();
+            }
+
+            return activeWorkCts.Token;
+        }
+
         // ==========================================
         // START WORKER THREAD (Thread + Thread.Start)
         // ==========================================
 
         public void Start()
         {
-            CancellationToken token;
+            Task? cleanupToWait;
+            lock (lifecycleLock)
+            {
+                cleanupToWait = pendingStopCleanupTask;
+            }
+
+            if (cleanupToWait != null && !cleanupToWait.IsCompleted && SynchronizationContext.Current == null)
+            {
+                try
+                {
+                    cleanupToWait.Wait(TimeSpan.FromSeconds(2));
+                }
+                catch
+                {
+                    // Ignore wait errors from prior shutdown cleanup.
+                }
+            }
+
             int startedThreadId;
 
             lock (lifecycleLock)
@@ -161,24 +209,28 @@ namespace WinFormsApp2.classes
                 if (isDisposed || !UserSession.IsLoggedIn || isEngineRunning)
                     return;
 
-                workerCts?.Dispose();
-                workerCts = new CancellationTokenSource();
-                token = workerCts.Token;
+                CancellationToken masterToken = EnsureActiveWorkTokenLocked();
+                CancellationTokenSource loopCts = CancellationTokenSource.CreateLinkedTokenSource(masterToken);
+                workerCts = loopCts;
+                CancellationToken token = loopCts.Token;
                 lastCheck = DateTime.Now;
 
-                Thread thread = new Thread(() => WorkerLoop(token))
+                Thread thread = new Thread(() => WorkerLoop(token, loopCts))
                 {
                     Name = "AutomationEngineWorker",
                     IsBackground = true
                 };
 
                 workerThread = thread;
+                activeWorkerThreads.Add(thread);
 
                 lock (stateLock)
                 {
                     isEngineRunning = true;
+                    activeWorkerCount++;
                     workerThreadId = thread.ManagedThreadId;
                     activeRoutineName = "Monitoring Schedules";
+                    stateVersion++;
                     startedThreadId = workerThreadId;
                 }
 
@@ -190,41 +242,51 @@ namespace WinFormsApp2.classes
         }
 
         // ==========================================
-        // STOP WORKER THREAD SAFELY
+        // STOP ALL ACTIVE WORKER THREADS SAFELY
         // ==========================================
 
         public void Stop()
         {
-            CancellationTokenSource? ctsToCancel;
-            Thread? threadToStop;
-            bool wasRunning;
+            StopCore(waitForWorkers: SynchronizationContext.Current == null, waitTimeout: TimeSpan.FromSeconds(5));
+        }
+
+        public Task StopAsync()
+        {
+            return Task.Run(() => StopCore(waitForWorkers: true, waitTimeout: TimeSpan.FromSeconds(5)));
+        }
+
+        private void StopCore(bool waitForWorkers, TimeSpan waitTimeout)
+        {
+            CancellationTokenSource? masterCtsToCancel;
+            CancellationTokenSource? workerCtsToCancel;
+            Thread[] threadsToWait;
+            Task[] tasksToWait;
+            bool hadWork;
 
             lock (lifecycleLock)
             {
-                wasRunning = isEngineRunning;
-                ctsToCancel = workerCts;
-                threadToStop = workerThread;
+                masterCtsToCancel = activeWorkCts;
+                workerCtsToCancel = workerCts;
+                activeWorkCts = null;
                 workerCts = null;
                 workerThread = null;
 
+                threadsToWait = activeWorkerThreads.ToArray();
+                tasksToWait = activeBatchTasks.ToArray();
+
                 lock (stateLock)
                 {
+                    hadWork = isEngineRunning || activeWorkerCount > 0 || manualQueue.Count > 0;
                     isEngineRunning = false;
-                    activeRoutineName = "Stopped";
+                    manualQueue.Clear();
+                    activeRoutineName = hadWork ? "Stopping..." : "Stopped";
+                    stateVersion++;
                 }
             }
 
-            if (ctsToCancel != null)
-            {
-                try
-                {
-                    ctsToCancel.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Already disposed.
-                }
-            }
+            // Signal cancellation immediately to ALL active workers (scheduler, on-demand manual workers, batch tasks, and in-flight SQL commands)
+            SafeCancelCts(masterCtsToCancel);
+            SafeCancelCts(workerCtsToCancel);
 
             try
             {
@@ -235,28 +297,143 @@ namespace WinFormsApp2.classes
                 // Already disposed during shutdown.
             }
 
-            // Never block the calling thread if it could be the WinForms UI thread while worker exits;
-            // only join briefly if called from a non-UI background thread.
-            if (threadToStop != null &&
-                threadToStop.IsAlive &&
-                Thread.CurrentThread.ManagedThreadId != threadToStop.ManagedThreadId &&
-                SynchronizationContext.Current == null)
+            if (waitForWorkers)
             {
-                threadToStop.Join(TimeSpan.FromSeconds(2));
+                bool allExited = WaitForWorkersToExit(threadsToWait, tasksToWait, waitTimeout);
+                if (allExited)
+                {
+                    SafeDisposeCts(masterCtsToCancel);
+                }
+
+                lock (stateLock)
+                {
+                    if (!isEngineRunning)
+                    {
+                        activeRoutineName = "Stopped";
+                        stateVersion++;
+                    }
+                }
+            }
+            else
+            {
+                // Never dispose masterCtsToCancel while any worker thread is still alive; wait and clean up asynchronously.
+                Task cleanupTask = Task.Run(() =>
+                {
+                    bool allExited = WaitForWorkersToExit(threadsToWait, tasksToWait, waitTimeout);
+                    if (allExited)
+                    {
+                        SafeDisposeCts(masterCtsToCancel);
+                    }
+                });
+
+                lock (lifecycleLock)
+                {
+                    pendingStopCleanupTask = cleanupTask;
+                }
+
+                lock (stateLock)
+                {
+                    if (!isEngineRunning)
+                    {
+                        activeRoutineName = "Stopped";
+                        stateVersion++;
+                    }
+                }
             }
 
-            ctsToCancel?.Dispose();
-
-            if (wasRunning)
+            if (hadWork)
             {
-                RecordActivity("Engine", "Background Automation Worker Thread stopped safely.");
+                RecordActivity("Engine", "All active automation workers stopped safely.");
                 RaiseStatusChanged("Worker Stopped");
             }
         }
 
-        public Task StopAsync()
+        private static bool WaitForWorkersToExit(Thread[] threads, Task[] tasks, TimeSpan timeout)
         {
-            return Task.Run(Stop);
+            Stopwatch sw = Stopwatch.StartNew();
+            bool allExited = true;
+            int currentThreadId = Thread.CurrentThread.ManagedThreadId;
+
+            foreach (Thread thread in threads)
+            {
+                if (!thread.IsAlive || thread.ManagedThreadId == currentThreadId)
+                    continue;
+
+                TimeSpan remaining = timeout - sw.Elapsed;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    allExited = false;
+                    break;
+                }
+
+                if (!thread.Join(remaining))
+                {
+                    allExited = false;
+                }
+            }
+
+            if (tasks.Length > 0)
+            {
+                TimeSpan remaining = timeout - sw.Elapsed;
+                if (remaining > TimeSpan.Zero)
+                {
+                    try
+                    {
+                        if (!Task.WaitAll(tasks, remaining))
+                        {
+                            allExited = false;
+                        }
+                    }
+                    catch (AggregateException)
+                    {
+                        // Expected when cancelled batch tasks throw OperationCanceledException.
+                    }
+                }
+                else
+                {
+                    foreach (Task task in tasks)
+                    {
+                        if (!task.IsCompleted)
+                        {
+                            allExited = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return allExited;
+        }
+
+        private static void SafeCancelCts(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+                return;
+
+            try
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed cleanly.
+            }
+        }
+
+        private static void SafeDisposeCts(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+                return;
+
+            try
+            {
+                cts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed cleanly.
+            }
         }
 
         // ==========================================
@@ -265,42 +442,94 @@ namespace WinFormsApp2.classes
 
         public bool QueueRoutineExecution(int routineId, string routineName)
         {
-            if (isDisposed || !UserSession.IsLoggedIn)
+            if (!UserSession.IsLoggedIn)
                 return false;
 
             int userId = UserSession.UserID;
             string safeName = string.IsNullOrWhiteSpace(routineName) ? $"Routine #{routineId}" : routineName.Trim();
+            bool spawnOnDemand = false;
 
-            lock (stateLock)
+            lock (lifecycleLock)
             {
-                manualQueue.Enqueue(new ManualRoutineRequest(userId, routineId, safeName));
+                if (isDisposed || !UserSession.IsLoggedIn)
+                    return false;
+
+                lock (stateLock)
+                {
+                    manualQueue.Enqueue(new ManualRoutineRequest(userId, routineId, safeName));
+                    stateVersion++;
+                }
+
+                if (!isEngineRunning)
+                {
+                    spawnOnDemand = true;
+                    CancellationToken masterToken = EnsureActiveWorkTokenLocked();
+                    CancellationTokenSource manualCts = CancellationTokenSource.CreateLinkedTokenSource(masterToken);
+                    CancellationToken manualToken = manualCts.Token;
+
+                    Thread onDemandWorker = new Thread(() =>
+                    {
+                        try
+                        {
+                            ProcessManualQueue(manualToken);
+                        }
+                        catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, manualToken))
+                        {
+                            RecordActivity("Manual Run", $"On-demand worker for '{safeName}' stopped safely.");
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.WriteLine("On-demand routine worker failed: " + ex.Message);
+                            RecordActivity("Error", $"On-demand worker error: {ex.Message}");
+                        }
+                        finally
+                        {
+                            lock (lifecycleLock)
+                            {
+                                activeWorkerThreads.Remove(Thread.CurrentThread);
+                                lock (stateLock)
+                                {
+                                    activeWorkerCount = Math.Max(0, activeWorkerCount - 1);
+                                    if (!isEngineRunning && activeWorkerCount == 0)
+                                    {
+                                        activeRoutineName = "Stopped";
+                                    }
+                                    stateVersion++;
+                                }
+                            }
+
+                            SafeDisposeCts(manualCts);
+
+                            if (!isDisposed)
+                            {
+                                var snap = GetSnapshot();
+                                RaiseStatusChanged(snap.IsRunning
+                                    ? $"Monitoring (Thread #{snap.WorkerThreadId})"
+                                    : snap.ActiveWorkerCount > 0
+                                        ? $"Active Workers: {snap.ActiveWorkerCount}"
+                                        : "Worker Stopped");
+                            }
+                        }
+                    })
+                    {
+                        Name = $"AutomationManualWorker_{routineId}",
+                        IsBackground = true
+                    };
+
+                    activeWorkerThreads.Add(onDemandWorker);
+                    lock (stateLock)
+                    {
+                        activeWorkerCount++;
+                        stateVersion++;
+                    }
+
+                    onDemandWorker.Start();
+                }
             }
 
             RecordActivity("Queue", $"Queued '{safeName}' for background worker execution.");
 
-            if (!IsRunning)
-            {
-                // Execute on an explicit background worker Thread if the continuous scheduler is currently paused.
-                Thread onDemandWorker = new Thread(() =>
-                {
-                    try
-                    {
-                        ProcessManualQueue(CancellationToken.None);
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.WriteLine("On-demand routine worker failed: " + ex.Message);
-                        RecordActivity("Error", $"On-demand worker error: {ex.Message}");
-                    }
-                })
-                {
-                    Name = $"AutomationManualWorker_{routineId}",
-                    IsBackground = true
-                };
-
-                onDemandWorker.Start();
-            }
-            else
+            if (!spawnOnDemand)
             {
                 try
                 {
@@ -320,7 +549,7 @@ namespace WinFormsApp2.classes
         // RUN ALL ENABLED ROUTINES ASYNC (BATCH)
         // ==========================================
 
-        public async Task<AutomationBatchResult> RunAllEnabledRoutinesAsync(
+        public Task<AutomationBatchResult> RunAllEnabledRoutinesAsync(
             int userId,
             IProgress<AutomationBatchProgress>? progress,
             CancellationToken cancellationToken)
@@ -328,162 +557,233 @@ namespace WinFormsApp2.classes
             if (userId <= 0)
                 throw new InvalidOperationException("Please log in to run automation routines.");
 
+            CancellationTokenSource linkedCts;
+            TaskCompletionSource<bool> registeredGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            lock (lifecycleLock)
+            {
+                if (isDisposed)
+                    throw new OperationCanceledException("Automation engine has been disposed.", cancellationToken);
+
+                CancellationToken masterToken = EnsureActiveWorkTokenLocked();
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, masterToken);
+
+                lock (stateLock)
+                {
+                    activeWorkerCount++;
+                    stateVersion++;
+                }
+            }
+
+            Task<AutomationBatchResult>? batchTask = null;
+            batchTask = RunAllEnabledRoutinesCoreAsync(userId, progress, linkedCts, () => batchTask, registeredGate.Task);
+
+            lock (lifecycleLock)
+            {
+                if (!batchTask.IsCompleted)
+                {
+                    activeBatchTasks.Add(batchTask);
+                }
+            }
+
+            registeredGate.TrySetResult(true);
+            return batchTask;
+        }
+
+        private async Task<AutomationBatchResult> RunAllEnabledRoutinesCoreAsync(
+            int userId,
+            IProgress<AutomationBatchProgress>? progress,
+            CancellationTokenSource linkedCts,
+            Func<Task?> selfAccessor,
+            Task registeredTask)
+        {
+            CancellationToken cancellationToken = linkedCts.Token;
             var stopwatch = Stopwatch.StartNew();
 
-            cancellationToken.ThrowIfCancellationRequested();
-            progress?.Report(new AutomationBatchProgress(
-                5,
-                "In Progress",
-                "Loading Routines",
-                0,
-                0,
-                0,
-                0,
-                0,
-                "Loading enabled automation routines from database..."));
-
-            using DataTable routinesTable = await DatabaseHelper.ExecuteQueryAsync(
-                @"SELECT RoutineID, RoutineName
-                  FROM dbo.Routines
-                  WHERE UserID = @UserID AND IsEnabled = 1
-                  ORDER BY RoutineID;",
-                cancellationToken,
-                new SqlParameter("@UserID", SqlDbType.Int) { Value = userId }).ConfigureAwait(false);
-
-            return await Task.Run(() =>
+            try
             {
-                int currentThreadId = Environment.CurrentManagedThreadId;
-                int totalRoutines = routinesTable.Rows.Count;
-                int completed = 0;
-                int batchSucceeded = 0;
-                int batchSkipped = 0;
-                int batchFailed = 0;
-                bool anyChanged = false;
+                await registeredTask.ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                progress?.Report(new AutomationBatchProgress(
+                    5,
+                    "In Progress",
+                    "Loading Routines",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "Loading enabled automation routines from database..."));
 
-                if (totalRoutines == 0)
+                using DataTable routinesTable = await DatabaseHelper.ExecuteQueryAsync(
+                    @"SELECT RoutineID, RoutineName
+                      FROM dbo.Routines
+                      WHERE UserID = @UserID AND IsEnabled = 1
+                      ORDER BY RoutineID;",
+                    cancellationToken,
+                    new SqlParameter("@UserID", SqlDbType.Int) { Value = userId }).ConfigureAwait(false);
+
+                return await Task.Run(() =>
                 {
-                    stopwatch.Stop();
-                    RecordActivity("Batch", "No enabled automation routines available to execute.");
-                    progress?.Report(new AutomationBatchProgress(
-                        100,
-                        "Completed",
-                        "None",
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        "No enabled routines found."));
-                    return new AutomationBatchResult(0, 0, 0, 0, currentThreadId, stopwatch.Elapsed);
-                }
+                    int currentThreadId = Environment.CurrentManagedThreadId;
+                    int totalRoutines = routinesTable.Rows.Count;
+                    int completed = 0;
+                    int batchSucceeded = 0;
+                    int batchSkipped = 0;
+                    int batchFailed = 0;
+                    bool anyChanged = false;
 
-                RecordActivity("Batch", $"Starting background batch run of {totalRoutines} enabled routine(s) on Worker Thread #{currentThreadId}.");
-
-                try
-                {
-                    foreach (DataRow row in routinesTable.Rows)
+                    if (totalRoutines == 0)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-
-                        int routineId = Convert.ToInt32(row["RoutineID"]);
-                        string routineName = Convert.ToString(row["RoutineName"]) ?? $"Routine #{routineId}";
-
-                        SetActiveRoutine($"Batch: {routineName}");
-                        int startPct = 10 + (int)Math.Round((completed / (double)totalRoutines) * 85.0);
+                        stopwatch.Stop();
+                        RecordActivity("Batch", "No enabled automation routines available to execute.");
                         progress?.Report(new AutomationBatchProgress(
-                            Math.Min(95, startPct),
-                            "In Progress",
-                            routineName,
-                            completed,
-                            totalRoutines,
-                            batchSucceeded,
-                            batchSkipped,
-                            batchFailed,
-                            $"Executing '{routineName}' ({completed + 1}/{totalRoutines}) on Worker Thread #{currentThreadId}..."));
+                            100,
+                            "Completed",
+                            "None",
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            "No enabled routines found."));
+                        return new AutomationBatchResult(0, 0, 0, 0, currentThreadId, stopwatch.Elapsed);
+                    }
 
-                        DateTime runAt = NormalizeTimestamp(DateTime.Now);
-                        var stats = ExecuteRoutineCore(
-                            userId,
-                            routineId,
-                            routineName,
-                            scheduleID: 0,
-                            scheduledAt: runAt,
-                            requireScheduleEnabled: false,
-                            cancellationToken: cancellationToken);
+                    RecordActivity("Batch", $"Starting background batch run of {totalRoutines} enabled routine(s) on Worker Thread #{currentThreadId}.");
 
-                        batchSucceeded += stats.Succeeded;
-                        batchSkipped += stats.Skipped;
-                        batchFailed += stats.Failed;
-                        if (stats.Succeeded > 0)
-                            anyChanged = true;
-
-                        completed++;
-
-                        int donePct = 10 + (int)Math.Round((completed / (double)totalRoutines) * 85.0);
-                        progress?.Report(new AutomationBatchProgress(
-                            Math.Min(95, donePct),
-                            "In Progress",
-                            routineName,
-                            completed,
-                            totalRoutines,
-                            batchSucceeded,
-                            batchSkipped,
-                            batchFailed,
-                            $"Finished '{routineName}' — Success: {stats.Succeeded}, Skipped: {stats.Skipped}, Failed: {stats.Failed}."));
-
-                        // Cooperative cancellation pause between routines so user can observe and cancel safely
-                        if (completed < totalRoutines && cancellationToken.WaitHandle.WaitOne(250))
+                    try
+                    {
+                        foreach (DataRow row in routinesTable.Rows)
+                        {
                             cancellationToken.ThrowIfCancellationRequested();
+
+                            int routineId = Convert.ToInt32(row["RoutineID"]);
+                            string routineName = Convert.ToString(row["RoutineName"]) ?? $"Routine #{routineId}";
+
+                            SetActiveRoutine($"Batch: {routineName}");
+                            int startPct = 10 + (int)Math.Round((completed / (double)totalRoutines) * 85.0);
+                            progress?.Report(new AutomationBatchProgress(
+                                Math.Min(95, startPct),
+                                "In Progress",
+                                routineName,
+                                completed,
+                                totalRoutines,
+                                batchSucceeded,
+                                batchSkipped,
+                                batchFailed,
+                                $"Executing '{routineName}' ({completed + 1}/{totalRoutines}) on Worker Thread #{currentThreadId}..."));
+
+                            DateTime runAt = NormalizeTimestamp(DateTime.Now);
+                            var stats = ExecuteRoutineCore(
+                                userId,
+                                routineId,
+                                routineName,
+                                scheduleID: 0,
+                                scheduledAt: runAt,
+                                requireScheduleEnabled: false,
+                                cancellationToken: cancellationToken);
+
+                            cancellationToken.ThrowIfCancellationRequested();
+
+                            batchSucceeded += stats.Succeeded;
+                            batchSkipped += stats.Skipped;
+                            batchFailed += stats.Failed;
+                            if (stats.Succeeded > 0)
+                                anyChanged = true;
+
+                            completed++;
+
+                            int donePct = 10 + (int)Math.Round((completed / (double)totalRoutines) * 85.0);
+                            progress?.Report(new AutomationBatchProgress(
+                                Math.Min(95, donePct),
+                                "In Progress",
+                                routineName,
+                                completed,
+                                totalRoutines,
+                                batchSucceeded,
+                                batchSkipped,
+                                batchFailed,
+                                $"Finished '{routineName}' — Success: {stats.Succeeded}, Skipped: {stats.Skipped}, Failed: {stats.Failed}."));
+
+                            // Cooperative cancellation pause between routines so user can observe and cancel safely
+                            if (completed < totalRoutines && cancellationToken.WaitHandle.WaitOne(250))
+                                cancellationToken.ThrowIfCancellationRequested();
+                        }
+
+                        cancellationToken.ThrowIfCancellationRequested();
+                        stopwatch.Stop();
+
+                        if (anyChanged && !cancellationToken.IsCancellationRequested && !isDisposed)
+                        {
+                            AutomationExecuted?.Invoke(this, EventArgs.Empty);
+                        }
+
+                        RecordActivity(
+                            "Batch",
+                            $"Batch completed ({completed} routines) — Success: {batchSucceeded}, Skipped: {batchSkipped}, Failed: {batchFailed} in {stopwatch.Elapsed.TotalSeconds:0.00}s.");
+
+                        progress?.Report(new AutomationBatchProgress(
+                            100,
+                            "Completed",
+                            "Completed",
+                            completed,
+                            totalRoutines,
+                            batchSucceeded,
+                            batchSkipped,
+                            batchFailed,
+                            $"Completed {completed} routine(s) in {stopwatch.Elapsed.TotalSeconds:0.00}s (Success: {batchSucceeded}, Skipped: {batchSkipped}, Failed: {batchFailed})."));
+
+                        return new AutomationBatchResult(
+                            completed,
+                            batchSucceeded,
+                            batchSkipped,
+                            batchFailed,
+                            currentThreadId,
+                            stopwatch.Elapsed);
                     }
-
-                    stopwatch.Stop();
-
-                    if (anyChanged)
+                    catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
                     {
-                        AutomationExecuted?.Invoke(this, EventArgs.Empty);
+                        RecordActivity("Batch", $"Batch execution cancelled safely after {completed}/{totalRoutines} routine(s).");
+                        if (ex is OperationCanceledException)
+                            throw;
+                        throw new OperationCanceledException("Automation batch cancelled safely.", ex, cancellationToken);
                     }
-
-                    RecordActivity(
-                        "Batch",
-                        $"Batch completed ({completed} routines) — Success: {batchSucceeded}, Skipped: {batchSkipped}, Failed: {batchFailed} in {stopwatch.Elapsed.TotalSeconds:0.00}s.");
-
-                    progress?.Report(new AutomationBatchProgress(
-                        100,
-                        "Completed",
-                        "Completed",
-                        completed,
-                        totalRoutines,
-                        batchSucceeded,
-                        batchSkipped,
-                        batchFailed,
-                        $"Completed {completed} routine(s) in {stopwatch.Elapsed.TotalSeconds:0.00}s (Success: {batchSucceeded}, Skipped: {batchSkipped}, Failed: {batchFailed})."));
-
-                    return new AutomationBatchResult(
-                        completed,
-                        batchSucceeded,
-                        batchSkipped,
-                        batchFailed,
-                        currentThreadId,
-                        stopwatch.Elapsed);
-                }
-                catch (OperationCanceledException)
+                    finally
+                    {
+                        bool runningNow = IsRunning;
+                        SetActiveRoutine(runningNow ? "Monitoring Schedules" : "Stopped");
+                        if (!isDisposed)
+                        {
+                            RaiseStatusChanged(runningNow ? $"Monitoring (Thread #{GetSnapshot().WorkerThreadId})" : "Worker Stopped");
+                        }
+                    }
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Task? self = selfAccessor();
+                lock (lifecycleLock)
                 {
-                    RecordActivity("Batch", $"Batch execution cancelled safely after {completed}/{totalRoutines} routine(s).");
-                    throw;
+                    if (self != null)
+                        activeBatchTasks.Remove(self);
+
+                    lock (stateLock)
+                    {
+                        activeWorkerCount = Math.Max(0, activeWorkerCount - 1);
+                        stateVersion++;
+                    }
                 }
-                finally
-                {
-                    SetActiveRoutine(IsRunning ? "Monitoring Schedules" : "Idle");
-                    RaiseStatusChanged(IsRunning ? $"Monitoring (Thread #{GetSnapshot().WorkerThreadId})" : "Idle");
-                }
-            }, cancellationToken).ConfigureAwait(false);
+
+                SafeDisposeCts(linkedCts);
+            }
         }
 
         // ==========================================
         // WORKER THREAD MAIN LOOP
         // ==========================================
 
-        private void WorkerLoop(CancellationToken token)
+        private void WorkerLoop(CancellationToken token, CancellationTokenSource loopCts)
         {
             int threadId = Environment.CurrentManagedThreadId;
 
@@ -517,33 +817,48 @@ namespace WinFormsApp2.classes
                         {
                             int userID = UserSession.UserID;
                             bool executed = CheckScheduledRoutines(userID, lastCheck, currentTime, token);
+                            if (token.IsCancellationRequested || isDisposed)
+                                break;
+
                             lastCheck = currentTime;
 
+                            int cycleNum;
                             lock (stateLock)
                             {
                                 totalCyclesCompleted++;
+                                cycleNum = totalCyclesCompleted;
                                 lastCycleTime = currentTime;
                                 activeRoutineName = "Monitoring Schedules";
+                                stateVersion++;
                             }
 
-                            if (executed)
+                            if (executed && !token.IsCancellationRequested && !isDisposed)
                             {
                                 AutomationExecuted?.Invoke(this, EventArgs.Empty);
                             }
 
-                            RaiseStatusChanged($"Monitoring (Thread #{threadId} · Cycle #{GetSnapshot().TotalCyclesCompleted})");
+                            if (!token.IsCancellationRequested && !isDisposed)
+                            {
+                                RaiseStatusChanged($"Monitoring (Thread #{threadId} · Cycle #{cycleNum})");
+                            }
                         }
                     }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, token))
                     {
                         break;
                     }
                     catch (Exception ex)
                     {
+                        if (token.IsCancellationRequested || isDisposed)
+                            break;
+
                         Debug.WriteLine("Automation Engine Worker Error: " + ex.Message);
                         RecordActivity("Error", $"Worker cycle error: {ex.Message}");
                         RaiseStatusChanged($"Error recovered: {ex.Message}");
                     }
+
+                    if (token.IsCancellationRequested || isDisposed)
+                        break;
 
                     // Sleep cooperatively until PollIntervalMs expires, manual work is queued, or Stop() cancels
                     try
@@ -560,14 +875,22 @@ namespace WinFormsApp2.classes
             }
             finally
             {
-                lock (stateLock)
+                lock (lifecycleLock)
                 {
-                    if (workerThreadId == threadId)
+                    activeWorkerThreads.Remove(Thread.CurrentThread);
+                    lock (stateLock)
                     {
-                        isEngineRunning = false;
-                        activeRoutineName = "Stopped";
+                        activeWorkerCount = Math.Max(0, activeWorkerCount - 1);
+                        if (workerThreadId == threadId)
+                        {
+                            isEngineRunning = false;
+                            activeRoutineName = "Stopped";
+                            stateVersion++;
+                        }
                     }
                 }
+
+                SafeDisposeCts(loopCts);
             }
         }
 
@@ -585,6 +908,8 @@ namespace WinFormsApp2.classes
                 if (next == null)
                     break;
 
+                token.ThrowIfCancellationRequested();
+
                 SetActiveRoutine($"Running: {next.RoutineName}");
                 RaiseStatusChanged($"Executing '{next.RoutineName}' on Worker Thread #{Environment.CurrentManagedThreadId}...");
 
@@ -600,7 +925,9 @@ namespace WinFormsApp2.classes
                         requireScheduleEnabled: false,
                         cancellationToken: token);
 
-                    if (stats.Succeeded > 0)
+                    token.ThrowIfCancellationRequested();
+
+                    if (stats.Succeeded > 0 && !token.IsCancellationRequested && !isDisposed)
                     {
                         AutomationExecuted?.Invoke(this, EventArgs.Empty);
                     }
@@ -609,9 +936,11 @@ namespace WinFormsApp2.classes
                         "Manual Run",
                         $"Executed '{next.RoutineName}' — Success: {stats.Succeeded}, Skipped: {stats.Skipped}, Failed: {stats.Failed}.");
                 }
-                catch (OperationCanceledException)
+                catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, token))
                 {
-                    throw;
+                    if (ex is OperationCanceledException)
+                        throw;
+                    throw new OperationCanceledException($"Manual routine '{next.RoutineName}' cancelled safely.", ex, token);
                 }
                 catch (Exception ex)
                 {
@@ -619,8 +948,12 @@ namespace WinFormsApp2.classes
                 }
                 finally
                 {
-                    SetActiveRoutine(IsRunning ? "Monitoring Schedules" : "Idle");
-                    RaiseStatusChanged(IsRunning ? $"Monitoring (Thread #{GetSnapshot().WorkerThreadId})" : "Idle");
+                    if (!token.IsCancellationRequested && !isDisposed)
+                    {
+                        bool runningNow = IsRunning;
+                        SetActiveRoutine(runningNow ? "Monitoring Schedules" : "Stopped");
+                        RaiseStatusChanged(runningNow ? $"Monitoring (Thread #{GetSnapshot().WorkerThreadId})" : "Worker Stopped");
+                    }
                 }
             }
         }
@@ -641,7 +974,7 @@ namespace WinFormsApp2.classes
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                using DataTable schedules = LoadSchedules(userID, date);
+                using DataTable schedules = LoadSchedules(userID, date, cancellationToken);
 
                 foreach (DataRow row in schedules.Rows)
                 {
@@ -690,7 +1023,7 @@ namespace WinFormsApp2.classes
         // LOAD ENABLED SCHEDULES
         // ==========================================
 
-        private DataTable LoadSchedules(int userID, DateTime date)
+        private DataTable LoadSchedules(int userID, DateTime date, CancellationToken cancellationToken)
         {
             string query = @"
                 SELECT
@@ -725,11 +1058,14 @@ namespace WinFormsApp2.classes
                 )
                 ORDER BY S.StartTime, S.ScheduleID;";
 
-            return DatabaseHelper.ExecuteQuery(
+            return DatabaseHelper.ExecuteQueryAsync(
                 query,
+                cancellationToken,
                 new SqlParameter("@UserID", SqlDbType.Int) { Value = userID },
                 new SqlParameter("@Date", SqlDbType.Date) { Value = date.Date },
-                new SqlParameter("@DayOfWeek", SqlDbType.TinyInt) { Value = (byte)date.DayOfWeek });
+                new SqlParameter("@DayOfWeek", SqlDbType.TinyInt) { Value = (byte)date.DayOfWeek })
+                .GetAwaiter()
+                .GetResult();
         }
 
         // ==========================================
@@ -764,56 +1100,69 @@ namespace WinFormsApp2.classes
                     WHERE A.RoutineID = @RoutineID AND R.UserID = @UserID
                     ORDER BY A.ActionOrder, A.ActionID;";
 
-            using DataTable actions = DatabaseHelper.ExecuteQuery(
+            using DataTable actions = DatabaseHelper.ExecuteQueryAsync(
                 query,
+                cancellationToken,
                 new SqlParameter("@RoutineID", SqlDbType.Int) { Value = routineID },
-                new SqlParameter("@UserID", SqlDbType.Int) { Value = userID });
+                new SqlParameter("@UserID", SqlDbType.Int) { Value = userID })
+                .GetAwaiter()
+                .GetResult();
 
             if (actions.Rows.Count == 0)
             {
                 RecordActivity("Routine", $"'{routineName}' has no configured actions to run.");
             }
 
-            foreach (DataRow row in actions.Rows)
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                int actionID = Convert.ToInt32(row["ActionID"]);
-                string actionType = Convert.ToString(row["ActionType"]) ?? "";
-                string? actionValue = row["ActionValue"] == DBNull.Value ? null : Convert.ToString(row["ActionValue"]);
-                int? deviceID = row["DeviceID"] == DBNull.Value ? null : Convert.ToInt32(row["DeviceID"]);
-
-                string? outcome = ExecuteSingleAction(
-                    userID,
-                    routineID,
-                    scheduleID,
-                    actionID,
-                    actionType,
-                    deviceID,
-                    actionValue,
-                    scheduledAt,
-                    requireScheduleEnabled);
-
-                if (outcome != null)
+                foreach (DataRow row in actions.Rows)
                 {
-                    executedAny = true;
-                    if (outcome.Equals("Success", StringComparison.OrdinalIgnoreCase))
-                        succeeded++;
-                    else if (outcome.Equals("Skipped", StringComparison.OrdinalIgnoreCase))
-                        skipped++;
-                    else
-                        failed++;
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    int actionID = Convert.ToInt32(row["ActionID"]);
+                    string actionType = Convert.ToString(row["ActionType"]) ?? "";
+                    string? actionValue = row["ActionValue"] == DBNull.Value ? null : Convert.ToString(row["ActionValue"]);
+                    int? deviceID = row["DeviceID"] == DBNull.Value ? null : Convert.ToInt32(row["DeviceID"]);
+
+                    string? outcome = ExecuteSingleAction(
+                        userID,
+                        routineID,
+                        scheduleID,
+                        actionID,
+                        actionType,
+                        deviceID,
+                        actionValue,
+                        scheduledAt,
+                        requireScheduleEnabled,
+                        cancellationToken);
+
+                    if (outcome != null)
+                    {
+                        executedAny = true;
+                        if (outcome.Equals("Success", StringComparison.OrdinalIgnoreCase))
+                            succeeded++;
+                        else if (outcome.Equals("Skipped", StringComparison.OrdinalIgnoreCase))
+                            skipped++;
+                        else
+                            failed++;
+                    }
                 }
             }
-
-            lock (stateLock)
+            finally
             {
-                if (executedAny || actions.Rows.Count == 0)
-                    totalRoutinesExecuted++;
+                if (executedAny || (actions.Rows.Count == 0 && !cancellationToken.IsCancellationRequested))
+                {
+                    lock (stateLock)
+                    {
+                        if (executedAny || actions.Rows.Count == 0)
+                            totalRoutinesExecuted++;
 
-                totalActionsSucceeded += succeeded;
-                totalActionsSkipped += skipped;
-                totalActionsFailed += failed;
+                        totalActionsSucceeded += succeeded;
+                        totalActionsSkipped += skipped;
+                        totalActionsFailed += failed;
+                        stateVersion++;
+                    }
+                }
             }
 
             return new RoutineRunStats(executedAny, succeeded, skipped, failed);
@@ -832,37 +1181,58 @@ namespace WinFormsApp2.classes
             int? deviceID,
             string? actionValue,
             DateTime scheduledAt,
-            bool requireScheduleEnabled)
+            bool requireScheduleEnabled,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             using SqlConnection connection = DatabaseConnection.GetConnection();
-            connection.Open();
+            try
+            {
+                connection.OpenAsync(cancellationToken).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
+            {
+                if (ex is OperationCanceledException)
+                    throw;
+                throw new OperationCanceledException("Connection open cancelled safely.", ex, cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             using SqlTransaction transaction = connection.BeginTransaction(IsolationLevel.Serializable);
 
             try
             {
-                if (AlreadyExecuted(connection, transaction, userID, scheduleID, actionID, scheduledAt))
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (AlreadyExecuted(connection, transaction, userID, scheduleID, actionID, scheduledAt, cancellationToken))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     transaction.Commit();
                     return null;
                 }
 
                 if (requireScheduleEnabled)
                 {
-                    if (!CanExecuteScheduled(connection, transaction, userID, routineID, scheduleID, actionID))
+                    if (!CanExecuteScheduled(connection, transaction, userID, routineID, scheduleID, actionID, cancellationToken))
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         transaction.Commit();
                         return null;
                     }
                 }
                 else
                 {
-                    if (!CanExecuteManual(connection, transaction, userID, routineID, actionID))
+                    if (!CanExecuteManual(connection, transaction, userID, routineID, actionID, cancellationToken))
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         transaction.Commit();
                         return null;
                     }
                 }
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 AutomationActionExecutor.ExecutionResult result =
                     AutomationActionExecutor.ExecuteAction(
@@ -871,7 +1241,10 @@ namespace WinFormsApp2.classes
                         userID,
                         actionType,
                         deviceID,
-                        actionValue);
+                        actionValue,
+                        cancellationToken);
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 SaveExecutionLog(
                     connection,
@@ -884,21 +1257,28 @@ namespace WinFormsApp2.classes
                     scheduledAt,
                     result.Status,
                     result.AffectedDevices,
-                    result.ErrorMessage);
+                    result.ErrorMessage,
+                    cancellationToken);
+
+                // Final cancellation check immediately before Commit so no device change persists after Stop().
+                cancellationToken.ThrowIfCancellationRequested();
 
                 transaction.Commit();
                 return result.Status;
             }
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
+            {
+                TryRollback(transaction);
+                if (ex is OperationCanceledException)
+                    throw;
+                throw new OperationCanceledException("Automation action rolled back on cancellation.", ex, cancellationToken);
+            }
             catch (Exception ex)
             {
-                try
-                {
-                    transaction.Rollback();
-                }
-                catch (Exception rollbackError)
-                {
-                    Debug.WriteLine("Rollback failed: " + rollbackError.Message);
-                }
+                TryRollback(transaction);
+
+                if (cancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException("Automation action cancelled.", ex, cancellationToken);
 
                 Debug.WriteLine("Action execution failed: " + ex.Message);
 
@@ -915,14 +1295,29 @@ namespace WinFormsApp2.classes
             }
         }
 
+        private static void TryRollback(SqlTransaction transaction)
+        {
+            try
+            {
+                transaction.Rollback();
+            }
+            catch (Exception rollbackError)
+            {
+                Debug.WriteLine("Rollback failed: " + rollbackError.Message);
+            }
+        }
+
         private bool CanExecuteScheduled(
             SqlConnection connection,
             SqlTransaction transaction,
             int userID,
             int routineID,
             int scheduleID,
-            int actionID)
+            int actionID,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             string query = @"
                 SELECT COUNT(*)
                 FROM dbo.Routines R
@@ -941,6 +1336,7 @@ namespace WinFormsApp2.classes
             command.Parameters.Add("@ScheduleID", SqlDbType.Int).Value = scheduleID;
             command.Parameters.Add("@ActionID", SqlDbType.Int).Value = actionID;
 
+            using var cancelScope = DatabaseHelper.RegisterCommandCancellation(command, cancellationToken);
             return Convert.ToInt32(command.ExecuteScalar()) > 0;
         }
 
@@ -949,8 +1345,11 @@ namespace WinFormsApp2.classes
             SqlTransaction transaction,
             int userID,
             int routineID,
-            int actionID)
+            int actionID,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             string query = @"
                 SELECT COUNT(*)
                 FROM dbo.Routines R
@@ -964,6 +1363,7 @@ namespace WinFormsApp2.classes
             command.Parameters.Add("@RoutineID", SqlDbType.Int).Value = routineID;
             command.Parameters.Add("@ActionID", SqlDbType.Int).Value = actionID;
 
+            using var cancelScope = DatabaseHelper.RegisterCommandCancellation(command, cancellationToken);
             return Convert.ToInt32(command.ExecuteScalar()) > 0;
         }
 
@@ -973,8 +1373,11 @@ namespace WinFormsApp2.classes
             int userID,
             int scheduleID,
             int actionID,
-            DateTime scheduledAt)
+            DateTime scheduledAt,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             string query = @"
                 SELECT COUNT(*)
                 FROM dbo.AutomationExecutionLogs WITH (UPDLOCK, HOLDLOCK)
@@ -989,6 +1392,7 @@ namespace WinFormsApp2.classes
             command.Parameters.Add("@ActionID", SqlDbType.Int).Value = actionID;
             command.Parameters.Add("@ScheduledAt", SqlDbType.DateTime2).Value = scheduledAt;
 
+            using var cancelScope = DatabaseHelper.RegisterCommandCancellation(command, cancellationToken);
             return Convert.ToInt32(command.ExecuteScalar()) > 0;
         }
 
@@ -1003,8 +1407,11 @@ namespace WinFormsApp2.classes
             DateTime scheduledAt,
             string status,
             int affectedDevices,
-            string? errorMessage)
+            string? errorMessage,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             string query = @"
                 INSERT INTO dbo.AutomationExecutionLogs
                 (
@@ -1033,6 +1440,7 @@ namespace WinFormsApp2.classes
             command.Parameters.Add("@ErrorMessage", SqlDbType.NVarChar, 500).Value =
                 errorMessage == null ? DBNull.Value : (object)errorMessage;
 
+            using var cancelScope = DatabaseHelper.RegisterCommandCancellation(command, cancellationToken);
             command.ExecuteNonQuery();
         }
 
@@ -1120,15 +1528,33 @@ namespace WinFormsApp2.classes
 
         public void Dispose()
         {
+            Task? cleanupToWait;
             lock (lifecycleLock)
             {
                 if (isDisposed)
                     return;
 
                 isDisposed = true;
+                cleanupToWait = pendingStopCleanupTask;
             }
 
-            Stop();
+            StopCore(
+                waitForWorkers: true,
+                waitTimeout: SynchronizationContext.Current == null
+                    ? TimeSpan.FromSeconds(5)
+                    : TimeSpan.FromSeconds(2));
+
+            if (cleanupToWait != null && !cleanupToWait.IsCompleted)
+            {
+                try
+                {
+                    cleanupToWait.Wait(TimeSpan.FromSeconds(2));
+                }
+                catch
+                {
+                    // Ignore prior cleanup errors during disposal.
+                }
+            }
 
             try
             {

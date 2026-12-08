@@ -1,0 +1,308 @@
+﻿using global::SmartHomeServer.Networking;
+
+namespace SmartHomeServer
+{
+    public partial class SmartHomeServer : Form
+    {
+        private readonly TcpServerService server = new();
+
+        private bool shuttingDown = false;
+        private bool busy = false;
+        private bool broadcasting = false;
+
+        public SmartHomeServer()
+        {
+            InitializeComponent();
+
+            // Server Events
+            server.LogReceived += AppendLog;
+            server.ClientsChanged += UpdateClients;
+
+            // Button Events
+            btnStartServer.Click += BtnStartServer_Click;
+            btnStopServer.Click += BtnStopServer_Click;
+            btnBroadcast.Click += BtnBroadcast_Click;
+
+            // Form Closing Event
+            FormClosing += ServerForm_FormClosing;
+
+            UpdateServerUI();
+
+            AppendLog("Server is ready.");
+        }
+
+        // =========================
+        // Start Server
+        // =========================
+
+        private async void BtnStartServer_Click(
+            object? sender, EventArgs e)
+        {
+            if (busy || shuttingDown || server.IsRunning)
+                return;
+
+            if (!int.TryParse(txtPort.Text, out int port)
+                || port < 1 || port > 65535)
+            {
+                MessageBox.Show(
+                    "Please enter a valid port number (1-65535).",
+                    "Invalid Port",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+
+                return;
+            }
+
+            busy = true;
+            UpdateServerUI();
+
+            try
+            {
+                await server.StartAsync(port);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("Start error: " + ex.Message);
+
+                MessageBox.Show(
+                    ex.Message,
+                    "Server Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+            finally
+            {
+                busy = false;
+                UpdateServerUI();
+            }
+        }
+
+        // =========================
+        // Stop Server
+        // =========================
+
+        private async void BtnStopServer_Click(
+            object? sender, EventArgs e)
+        {
+            if (busy || broadcasting || shuttingDown)
+                return;
+
+            busy = true;
+            UpdateServerUI();
+
+            try
+            {
+                await server.StopAsync();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("Stop error: " + ex.Message);
+            }
+            finally
+            {
+                busy = false;
+                UpdateServerUI();
+            }
+        }
+
+        // =========================
+        // Broadcast Message
+        // =========================
+
+        private async void BtnBroadcast_Click(
+            object? sender, EventArgs e)
+        {
+            if (busy || broadcasting || shuttingDown)
+                return;
+
+            string message = txtBroadcastMessage.Text.Trim();
+
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                MessageBox.Show("Please enter a message.");
+                return;
+            }
+
+            if (!server.IsRunning ||
+                server.GetConnectedClients().Length == 0)
+            {
+                MessageBox.Show("No connected clients.");
+                return;
+            }
+
+            broadcasting = true;
+            UpdateServerUI();
+
+            try
+            {
+                await server.BroadcastAsync(message);
+
+                txtBroadcastMessage.Clear();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("Broadcast error: " + ex.Message);
+            }
+            finally
+            {
+                broadcasting = false;
+                UpdateServerUI();
+            }
+        }
+
+        // =========================
+        // Thread-Safe GUI Updates
+        // =========================
+
+        private void RunOnUI(Action action)
+        {
+            if (IsDisposed || Disposing)
+                return;
+
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed && !Disposing)
+                            action();
+                    }));
+                }
+                catch (InvalidOperationException)
+                {
+                    // Form is closing or handle is unavailable.
+                }
+
+                return;
+            }
+
+            action();
+        }
+
+        // =========================
+        // Server Activity Log
+        // =========================
+
+        private void AppendLog(string message)
+        {
+            RunOnUI(() =>
+            {
+                rtbServerLog.AppendText(
+                    message + Environment.NewLine);
+
+                rtbServerLog.SelectionStart =
+                    rtbServerLog.TextLength;
+
+                rtbServerLog.ScrollToCaret();
+            });
+        }
+
+        // =========================
+        // Connected Clients
+        // =========================
+
+        private void UpdateClients(string[] clients)
+        {
+            RunOnUI(() =>
+            {
+                string[] currentClients =
+                    server.GetConnectedClients();
+
+                lstClients.Items.Clear();
+
+                lstClients.Items.AddRange(currentClients);
+
+                lblClientCount.Text =
+                    currentClients.Length.ToString();
+
+                UpdateServerUI();
+            });
+        }
+
+        // =========================
+        // Update Server Status
+        // =========================
+
+        private void UpdateServerUI()
+        {
+            bool running = server.IsRunning;
+
+            bool hasClients =
+                server.GetConnectedClients().Length > 0;
+
+            bool available = !busy && !shuttingDown;
+
+            btnStartServer.Enabled =
+                available && !running;
+
+            btnStopServer.Enabled =
+                available && running && !broadcasting;
+
+            txtPort.Enabled =
+                available && !running;
+
+            btnBroadcast.Enabled =
+                available && running &&
+                hasClients && !broadcasting;
+
+            txtBroadcastMessage.Enabled =
+                btnBroadcast.Enabled;
+
+            if (running)
+            {
+                lblServerStatus.Text = "● Server Online";
+
+                lblServerStatus.ForeColor =
+                    Color.FromArgb(49, 227, 128);
+            }
+            else
+            {
+                lblServerStatus.Text = "● Server Offline";
+
+                lblServerStatus.ForeColor =
+                    Color.FromArgb(255, 87, 87);
+            }
+        }
+
+        // =========================
+        // Graceful Shutdown
+        // =========================
+
+        private async void ServerForm_FormClosing(
+            object? sender, FormClosingEventArgs e)
+        {
+            if (shuttingDown)
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            e.Cancel = true;
+            shuttingDown = true;
+
+            UpdateServerUI();
+
+            try
+            {
+                while (busy || broadcasting)
+                    await Task.Delay(50);
+
+                await server.StopAsync();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("Shutdown error: " + ex.Message);
+            }
+            finally
+            {
+                server.LogReceived -= AppendLog;
+                server.ClientsChanged -= UpdateClients;
+
+                FormClosing -= ServerForm_FormClosing;
+
+                Close();
+            }
+        }
+    }
+}

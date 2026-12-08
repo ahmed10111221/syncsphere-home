@@ -183,7 +183,7 @@ namespace WinFormsApp2.classes
 
                 cancellationToken.ThrowIfCancellationRequested();
                 progress?.Report(new EnergyReportProgress(
-                    15,
+                    8,
                     EnergyOperationState.Processing,
                     "Loading Solar & Battery",
                     "Reading latest solar generation and backup battery metrics..."));
@@ -206,7 +206,7 @@ namespace WinFormsApp2.classes
 
                 cancellationToken.ThrowIfCancellationRequested();
                 progress?.Report(new EnergyReportProgress(
-                    25,
+                    11,
                     EnergyOperationState.Processing,
                     "Loading Devices",
                     "Querying user rooms and connected smart devices..."));
@@ -223,10 +223,10 @@ namespace WinFormsApp2.classes
 
                 cancellationToken.ThrowIfCancellationRequested();
                 progress?.Report(new EnergyReportProgress(
-                    35,
+                    15,
                     EnergyOperationState.Processing,
                     "Loading Energy Readings",
-                    $"Fetching energy meter readings ({periodLabel})..."));
+                    $"Fetching recorded energy readings ({periodLabel}, includes simulated usage)..."));
 
                 string readingsSql = startDate.HasValue
                     ? @"SELECT E.DeviceID, E.ReadingTime, E.EnergyKWh
@@ -269,27 +269,51 @@ namespace WinFormsApp2.classes
                     DateTime minReadingDate = DateTime.MaxValue;
                     DateTime maxReadingDate = DateTime.MinValue;
                     int totalReadings = readingsTable.Rows.Count;
+                    int readingReportStep = Math.Max(1, totalReadings / 20);
 
-                    foreach (DataRow rRow in readingsTable.Rows)
+                    if (totalReadings == 0)
                     {
-                        if (cancellationToken.IsCancellationRequested)
+                        progress?.Report(new EnergyReportProgress(
+                            55,
+                            EnergyOperationState.Processing,
+                            "Processing Readings",
+                            $"0 recorded readings found for {periodLabel}; evaluating configured devices on Worker Thread #{workerThreadId}..."));
+                    }
+                    else
+                    {
+                        for (int rIndex = 0; rIndex < totalReadings; rIndex++)
+                        {
                             cancellationToken.ThrowIfCancellationRequested();
 
-                        int devId = Convert.ToInt32(rRow["DeviceID"]);
-                        DateTime readingTime = Convert.ToDateTime(rRow["ReadingTime"]);
-                        decimal kwh = Convert.ToDecimal(rRow["EnergyKWh"]);
+                            DataRow rRow = readingsTable.Rows[rIndex];
+                            int devId = Convert.ToInt32(rRow["DeviceID"]);
+                            DateTime readingTime = Convert.ToDateTime(rRow["ReadingTime"]);
+                            decimal kwh = Convert.ToDecimal(rRow["EnergyKWh"]);
 
-                        if (!readingsByDevice.TryGetValue(devId, out var list))
-                        {
-                            list = new List<(DateTime, decimal)>();
-                            readingsByDevice[devId] = list;
+                            if (!readingsByDevice.TryGetValue(devId, out var list))
+                            {
+                                list = new List<(DateTime, decimal)>();
+                                readingsByDevice[devId] = list;
+                            }
+
+                            list.Add((readingTime, kwh));
+                            globalHourlyTotals[readingTime.Hour] += kwh;
+
+                            if (readingTime.Date < minReadingDate) minReadingDate = readingTime.Date;
+                            if (readingTime.Date > maxReadingDate) maxReadingDate = readingTime.Date;
+
+                            int processedReadings = rIndex + 1;
+                            if (processedReadings % readingReportStep == 0 || processedReadings == totalReadings)
+                            {
+                                double readingRatio = processedReadings / (double)totalReadings;
+                                int pct = 15 + (int)Math.Round(readingRatio * 40.0);
+                                progress?.Report(new EnergyReportProgress(
+                                    Math.Min(55, pct),
+                                    EnergyOperationState.Processing,
+                                    "Processing Readings",
+                                    $"Processed {processedReadings:N0}/{totalReadings:N0} readings ({readingRatio * 100.0:0.0}%) on Worker Thread #{workerThreadId}..."));
+                            }
                         }
-
-                        list.Add((readingTime, kwh));
-                        globalHourlyTotals[readingTime.Hour] += kwh;
-
-                        if (readingTime.Date < minReadingDate) minReadingDate = readingTime.Date;
-                        if (readingTime.Date > maxReadingDate) maxReadingDate = readingTime.Date;
                     }
 
                     int observedDays = period == EnergyReportPeriod.AllTime && totalReadings > 0
@@ -299,16 +323,11 @@ namespace WinFormsApp2.classes
                     decimal grandTotalEnergy = readingsByDevice.Values.Sum(list => list.Sum(x => x.KWh));
                     int deviceCount = devicesTable.Rows.Count;
                     var deviceItems = new List<DeviceEnergyReportItem>(deviceCount);
-
-                    // Cooperative pacing ensures real stage visibility and allows interactive testing of cancellation
-                    int perDeviceDelayMs = deviceCount > 0
-                        ? Math.Clamp(1200 / Math.Max(1, deviceCount), 20, 180)
-                        : 150;
+                    int analyzedReadings = 0;
 
                     for (int i = 0; i < deviceCount; i++)
                     {
-                        if (cancellationToken.IsCancellationRequested)
-                            cancellationToken.ThrowIfCancellationRequested();
+                        cancellationToken.ThrowIfCancellationRequested();
 
                         DataRow dRow = devicesTable.Rows[i];
                         int devId = Convert.ToInt32(dRow["DeviceID"]);
@@ -318,13 +337,6 @@ namespace WinFormsApp2.classes
                         bool isOn = Convert.ToBoolean(dRow["IsOn"]);
                         bool isOnline = Convert.ToBoolean(dRow["IsOnline"]);
 
-                        int pct = 35 + (int)Math.Round(((i + 1) / (double)Math.Max(1, deviceCount)) * 45.0);
-                        progress?.Report(new EnergyReportProgress(
-                            Math.Min(80, pct),
-                            EnergyOperationState.Processing,
-                            "Analyzing Devices",
-                            $"Analyzing device {i + 1}/{deviceCount}: {devName} ({roomName}) on Worker Thread #{workerThreadId}..."));
-
                         readingsByDevice.TryGetValue(devId, out var devReadings);
                         devReadings ??= new List<(DateTime, decimal)>();
 
@@ -332,9 +344,12 @@ namespace WinFormsApp2.classes
                         var deviceHourly = new decimal[24];
                         foreach (var reading in devReadings)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             devTotalKWh += reading.KWh;
                             deviceHourly[reading.Time.Hour] += reading.KWh;
                         }
+
+                        analyzedReadings += devReadings.Count;
 
                         decimal avgDailyKWh = devTotalKWh / observedDays;
                         decimal projectedMonthlyKWh = avgDailyKWh * 30m;
@@ -384,15 +399,23 @@ namespace WinFormsApp2.classes
                             EfficiencyRating = efficiencyRating
                         });
 
-                        // Cancellable wait returns immediately when user clicks Cancel
-                        if (cancellationToken.WaitHandle.WaitOne(perDeviceDelayMs))
-                            cancellationToken.ThrowIfCancellationRequested();
+                        double analysisRatio = totalReadings > 0
+                            ? analyzedReadings / (double)totalReadings
+                            : (i + 1) / (double)Math.Max(1, deviceCount);
+                        int pct = 55 + (int)Math.Round(analysisRatio * 35.0);
+                        progress?.Report(new EnergyReportProgress(
+                            Math.Min(90, pct),
+                            EnergyOperationState.Processing,
+                            "Analyzing Readings",
+                            totalReadings > 0
+                                ? $"Analyzed {analyzedReadings:N0}/{totalReadings:N0} readings ({analysisRatio * 100.0:0.0}%) — {devName} ({roomName}) on Worker Thread #{workerThreadId}..."
+                                : $"Evaluated device {i + 1}/{deviceCount}: {devName} ({roomName}) on Worker Thread #{workerThreadId}..."));
                     }
 
                     // Stage 4: Room aggregation & peak profiling
                     cancellationToken.ThrowIfCancellationRequested();
                     progress?.Report(new EnergyReportProgress(
-                        86,
+                        92,
                         EnergyOperationState.Processing,
                         "Aggregating Rooms",
                         "Computing room-level energy costs, shares, and peak demand hours..."));
@@ -419,12 +442,10 @@ namespace WinFormsApp2.classes
                         .OrderByDescending(r => r.TotalEnergyKWh)
                         .ToList();
 
-                    if (cancellationToken.WaitHandle.WaitOne(150))
-                        cancellationToken.ThrowIfCancellationRequested();
-
                     // Stage 5: Projections, Solar Net Offset, and Actionable Insights
+                    cancellationToken.ThrowIfCancellationRequested();
                     progress?.Report(new EnergyReportProgress(
-                        94,
+                        96,
                         EnergyOperationState.Processing,
                         "Compiling Recommendations",
                         "Generating 30-day projections, Eco Mode savings, and efficiency insights..."));
@@ -441,7 +462,7 @@ namespace WinFormsApp2.classes
                     }
 
                     string peakSummary = overallPeakHour >= 0
-                        ? $"{DateTime.Today.AddHours(overallPeakHour).ToString("h:00 tt", CultureInfo.InvariantCulture)} ({overallPeakEnergy:0.00##} kWh)"
+                        ? $"{DateTime.Today.AddHours(overallPeakHour).ToString("h:00 tt", CultureInfo.InvariantCulture)} ({overallPeakEnergy.ToString("0.00##", CultureInfo.InvariantCulture)} kWh)"
                         : "No peak recorded";
 
                     decimal totalCost = grandTotalEnergy * electricityRate;
@@ -459,11 +480,11 @@ namespace WinFormsApp2.classes
                     var insights = new List<string>();
                     if (totalReadings == 0)
                     {
-                        insights.Add($"No energy readings found for {periodLabel}. Turn devices ON to let the simulator record live readings.");
+                        insights.Add($"No energy readings found for {periodLabel}. Turn devices ON to let the simulator record estimated usage.");
                     }
                     else
                     {
-                        insights.Add($"Analyzed {totalReadings:N0} meter readings across {sortedDevices.Count} devices and {roomItems.Count} rooms ({observedDays} days).");
+                        insights.Add($"Analyzed {totalReadings:N0} recorded energy readings across {sortedDevices.Count} devices and {roomItems.Count} rooms ({observedDays} days).");
                         insights.Add($"Peak home demand occurs around {peakSummary}. Shifting heavy loads away from peak hours reduces strain.");
 
                         if (sortedDevices.Count > 0 && sortedDevices[0].TotalEnergyKWh > 0m)
@@ -486,11 +507,11 @@ namespace WinFormsApp2.classes
                         {
                             insights.Add($"Solar generation ({solarGenerationKWh:F1} kWh) brings net grid draw down to {netGridEnergy:0.00##} kWh.");
                         }
+
+                        insights.Add("Data source note: Recorded readings include simulated device estimates rather than physical hardware meter measurements.");
                     }
 
-                    if (cancellationToken.WaitHandle.WaitOne(120))
-                        cancellationToken.ThrowIfCancellationRequested();
-
+                    cancellationToken.ThrowIfCancellationRequested();
                     stopwatch.Stop();
 
                     int runNumber;
@@ -538,7 +559,7 @@ namespace WinFormsApp2.classes
 
                 return result;
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException || cancellationToken.IsCancellationRequested)
             {
                 lock (statsLock)
                 {
@@ -551,7 +572,10 @@ namespace WinFormsApp2.classes
                     "Cancelled",
                     "Energy report calculation was cancelled safely by the user."));
 
-                throw;
+                if (ex is OperationCanceledException)
+                    throw;
+
+                throw new OperationCanceledException("Energy report calculation was cancelled.", ex, cancellationToken);
             }
             catch (Exception ex)
             {
@@ -583,13 +607,14 @@ namespace WinFormsApp2.classes
 
                 var sb = new StringBuilder();
                 sb.AppendLine("SmartHome Energy Consumption Report");
-                sb.AppendLine($"Generated At,{EscapeCsv(report.GeneratedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))}");
-                sb.AppendLine($"Period,{EscapeCsv(report.PeriodLabel)}");
-                sb.AppendLine($"Total Energy (kWh),{report.TotalEnergyKWh:0.0000}");
-                sb.AppendLine($"Total Cost ({report.CurrencyCode}),{report.TotalCost:0.00}");
-                sb.AppendLine($"CO2 Emissions (kg),{report.TotalCo2Kg:0.00}");
-                sb.AppendLine($"Projected 30-Day Cost ({report.CurrencyCode}),{report.ProjectedMonthlyCost:0.00}");
-                sb.AppendLine($"Peak Demand,{EscapeCsv(report.PeakHourSummary)}");
+                AppendCsvRow(sb, "Generated At", report.GeneratedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+                AppendCsvRow(sb, "Period", report.PeriodLabel);
+                AppendCsvRow(sb, "Data Source", "Recorded database readings (includes simulated device usage)");
+                AppendCsvRow(sb, "Total Energy (kWh)", report.TotalEnergyKWh.ToString("0.0000", CultureInfo.InvariantCulture));
+                AppendCsvRow(sb, $"Total Cost ({report.CurrencyCode})", report.TotalCost.ToString("0.00", CultureInfo.InvariantCulture));
+                AppendCsvRow(sb, "CO2 Emissions (kg)", report.TotalCo2Kg.ToString("0.00", CultureInfo.InvariantCulture));
+                AppendCsvRow(sb, $"Projected 30-Day Cost ({report.CurrencyCode})", report.ProjectedMonthlyCost.ToString("0.00", CultureInfo.InvariantCulture));
+                AppendCsvRow(sb, "Peak Demand", report.PeakHourSummary);
                 sb.AppendLine();
                 sb.AppendLine("Device,Room,Type,Status,Readings,Total kWh,Avg Daily kWh,Estimated Cost,CO2 (kg),Share %,Peak Hour,Efficiency");
 
@@ -597,10 +622,10 @@ namespace WinFormsApp2.classes
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     string status = !item.IsOnline ? "Offline" : item.IsOn ? "ON" : "OFF";
-                    sb.AppendLine(string.Join(",",
-                        EscapeCsv(item.DeviceName),
-                        EscapeCsv(item.RoomName),
-                        EscapeCsv(item.DeviceType),
+                    AppendCsvRow(sb,
+                        item.DeviceName,
+                        item.RoomName,
+                        item.DeviceType,
                         status,
                         item.ReadingsCount.ToString(CultureInfo.InvariantCulture),
                         item.TotalEnergyKWh.ToString("0.0000", CultureInfo.InvariantCulture),
@@ -608,14 +633,26 @@ namespace WinFormsApp2.classes
                         item.EstimatedCost.ToString("0.00", CultureInfo.InvariantCulture),
                         item.Co2EmissionsKg.ToString("0.00", CultureInfo.InvariantCulture),
                         item.SharePercentage.ToString("0.0", CultureInfo.InvariantCulture),
-                        EscapeCsv(item.PeakHourLabel),
-                        EscapeCsv(item.EfficiencyRating)));
+                        item.PeakHourLabel,
+                        item.EfficiencyRating);
                 }
 
                 return sb.ToString();
             }, cancellationToken).ConfigureAwait(false);
 
             await File.WriteAllTextAsync(filePath, csv, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        }
+
+        private static void AppendCsvRow(StringBuilder sb, params string[] fields)
+        {
+            for (int i = 0; i < fields.Length; i++)
+            {
+                if (i > 0)
+                    sb.Append(',');
+                sb.Append(EscapeCsv(fields[i]));
+            }
+
+            sb.AppendLine();
         }
 
         private static string EscapeCsv(string value)
