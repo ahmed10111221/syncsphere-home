@@ -72,6 +72,12 @@ namespace Smarthome_.net9
                 await Task.WhenAll(
                     LoadDeviceOverviewAsync(silentOnError: false, CancellationToken.None),
                     LoadEnergyUsageAsync(silentOnError: false, CancellationToken.None));
+
+                if (!IsDisposed && !Disposing)
+                {
+                    UpdateSyncStatsBanner();
+                    AppendDashboardFeed($"[{DateTime.Now:HH:mm:ss}] Quick control toggled lighting ({result.Changed} updated).");
+                }
             }
             catch (Exception ex) when (ex is SqlException or InvalidOperationException)
             {
@@ -152,6 +158,12 @@ namespace Smarthome_.net9
                 await Task.WhenAll(
                     LoadDeviceOverviewAsync(silentOnError: false, CancellationToken.None),
                     LoadEnergyUsageAsync(silentOnError: false, CancellationToken.None));
+
+                if (!IsDisposed && !Disposing)
+                {
+                    UpdateSyncStatsBanner();
+                    AppendDashboardFeed($"[{DateTime.Now:HH:mm:ss}] Quick control toggled {deviceType} ({rows} updated).");
+                }
             }
             catch (Exception ex)
             {

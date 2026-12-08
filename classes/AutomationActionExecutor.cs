@@ -2,6 +2,7 @@
 using System;
 using System.Data;
 using System.Globalization;
+using System.Threading;
 using Microsoft.Data.SqlClient;
 
 namespace WinFormsApp2.classes
@@ -32,8 +33,11 @@ namespace WinFormsApp2.classes
             int userID,
             string actionType,
             int? deviceID,
-            string? actionValue)
+            string? actionValue,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             string action =
                 actionType.Trim().ToLowerInvariant();
 
@@ -42,13 +46,13 @@ namespace WinFormsApp2.classes
                 case "turn on lights":
 
                     return UpdateLighting(connection, transaction, userID,
-                        new(LightingAction.Power, deviceID, On: true));
+                        new(LightingAction.Power, deviceID, On: true), cancellationToken);
 
 
                 case "turn off lights":
 
                     return UpdateLighting(connection, transaction, userID,
-                        new(LightingAction.Power, deviceID, On: false));
+                        new(LightingAction.Power, deviceID, On: false), cancellationToken);
 
 
                 case "activate security":
@@ -59,7 +63,8 @@ namespace WinFormsApp2.classes
                         userID,
                         deviceID,
                         "Security",
-                        true
+                        true,
+                        cancellationToken
                     );
 
 
@@ -71,7 +76,8 @@ namespace WinFormsApp2.classes
                         userID,
                         deviceID,
                         "Security",
-                        false
+                        false,
+                        cancellationToken
                     );
 
 
@@ -83,7 +89,8 @@ namespace WinFormsApp2.classes
                         userID,
                         deviceID,
                         "TV",
-                        true
+                        true,
+                        cancellationToken
                     );
 
 
@@ -95,7 +102,8 @@ namespace WinFormsApp2.classes
                         userID,
                         deviceID,
                         "TV",
-                        false
+                        false,
+                        cancellationToken
                     );
 
 
@@ -114,7 +122,8 @@ namespace WinFormsApp2.classes
                         userID,
                         deviceID,
                         null,
-                        true
+                        true,
+                        cancellationToken
                     );
 
 
@@ -133,7 +142,8 @@ namespace WinFormsApp2.classes
                         userID,
                         deviceID,
                         null,
-                        false
+                        false,
+                        cancellationToken
                     );
 
 
@@ -142,7 +152,7 @@ namespace WinFormsApp2.classes
                             CultureInfo.InvariantCulture, out int level) || level is < 0 or > 100)
                         return Skipped("Set a lighting brightness from 0 to 100.");
                     return UpdateLighting(connection, transaction, userID,
-                        new(LightingAction.Brightness, deviceID, Brightness: level));
+                        new(LightingAction.Brightness, deviceID, Brightness: level), cancellationToken);
 
 
                 case "set temperature":
@@ -184,13 +194,25 @@ namespace WinFormsApp2.classes
         // ==========================================
 
         private static ExecutionResult UpdateLighting(SqlConnection connection, SqlTransaction transaction,
-            int userId, LightingChange change)
+            int userId, LightingChange change, CancellationToken cancellationToken)
         {
-            var result = LightingRepository.ChangeAsync(connection, transaction, userId, change,
-                CancellationToken.None).GetAwaiter().GetResult();
-            return result.Changed == 0
-                ? Skipped("No matching online lights require a change.")
-                : new ExecutionResult { Status = "Success", AffectedDevices = result.Changed };
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var result = LightingRepository.ChangeAsync(connection, transaction, userId, change,
+                    cancellationToken).GetAwaiter().GetResult();
+                cancellationToken.ThrowIfCancellationRequested();
+                return result.Changed == 0
+                    ? Skipped("No matching online lights require a change.")
+                    : new ExecutionResult { Status = "Success", AffectedDevices = result.Changed };
+            }
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
+            {
+                if (ex is OperationCanceledException)
+                    throw;
+
+                throw new OperationCanceledException("Lighting automation action was cancelled.", ex, cancellationToken);
+            }
         }
 
         private static ExecutionResult UpdateDeviceState(
@@ -199,8 +221,10 @@ namespace WinFormsApp2.classes
             int userID,
             int? deviceID,
             string? deviceType,
-            bool isOn)
+            bool isOn,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string query = @"
 
                 UPDATE D
@@ -269,8 +293,21 @@ namespace WinFormsApp2.classes
             ).Value = isOn;
 
 
-            int affectedDevices =
-                command.ExecuteNonQuery();
+            int affectedDevices;
+            try
+            {
+                using var cancelScope = DatabaseHelper.RegisterCommandCancellation(command, cancellationToken);
+                affectedDevices = command.ExecuteNonQuery();
+            }
+            catch (Exception ex) when (DatabaseHelper.IsCancellationException(ex, cancellationToken))
+            {
+                if (ex is OperationCanceledException)
+                    throw;
+
+                throw new OperationCanceledException("Device state update was cancelled.", ex, cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
 
             if (affectedDevices == 0)
