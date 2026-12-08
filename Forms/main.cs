@@ -12,6 +12,7 @@ using WinFormsApp2.Popups;
 using WinFormsApp2.UserControls;
 using static System.Windows.Forms.DataFormats;
 using WinFormsApp2.classes;
+using WinFormsApp2.Forms;
 
 namespace WinFormsApp2
 {
@@ -135,7 +136,7 @@ namespace WinFormsApp2
         {
             base.OnShown(e);
             InitializeNotificationBadge();
-
+            _ = InitializeNetworkConnectionAsync();
             InitializeAutomationEngine();
             if (UserSession.IsLoggedIn && energySimulator is null)
             {
@@ -186,6 +187,7 @@ namespace WinFormsApp2
             base.OnFormClosing(e);
             if (e.Cancel)
                 return;
+            _ = ShutdownNetworkAsync();
             if (energyShutdown is not null)
             {
                 e.Cancel = e.CloseReason == CloseReason.UserClosing;
@@ -318,7 +320,7 @@ namespace WinFormsApp2
             FormClosedEventArgs e)
         {
             DisposeAutomationEngine();
-
+            NetworkManager.Instance.ConnectionStatusChanged -= OnNetworkStatusChanged;
             base.OnFormClosed(e);
         }
 
@@ -748,6 +750,87 @@ namespace WinFormsApp2
             pnlProfileMenu.Visible = false;
 
             pnlNotificationsMenu.Visible = false;
+        }
+        // ==========================================
+        // TCP NETWORK CLIENT INTEGRATION
+        // ==========================================
+        private NetworkConnectionForm? networkConnectionForm;
+
+        private async Task InitializeNetworkConnectionAsync()
+        {
+            NetworkManager.Instance.ConnectionStatusChanged -= OnNetworkStatusChanged;
+            NetworkManager.Instance.ConnectionStatusChanged += OnNetworkStatusChanged;
+
+            lblConnection.Cursor = Cursors.Hand;
+            lblConnection.Click -= LblConnection_Click;
+            lblConnection.Click += LblConnection_Click;
+
+            UpdateConnectionLabel(NetworkManager.Instance.IsConnected);
+
+            if (!UserSession.IsLoggedIn || NetworkManager.Instance.IsConnected)
+                return;
+
+            try
+            {
+                await NetworkManager.Instance.ConnectAsync("127.0.0.1", 5000);
+            }
+            catch (Exception ex)
+            {
+                // Keep UI responsive even if the server is currently offline
+                System.Diagnostics.Debug.WriteLine($"Initial TCP connection skipped: {ex.Message}");
+                UpdateConnectionLabel(false);
+            }
+        }
+
+        private void LblConnection_Click(object? sender, EventArgs e)
+        {
+            if (networkConnectionForm == null || networkConnectionForm.IsDisposed)
+            {
+                networkConnectionForm = new NetworkConnectionForm();
+                networkConnectionForm.Show(this);
+            }
+            else
+            {
+                if (networkConnectionForm.WindowState == FormWindowState.Minimized)
+                    networkConnectionForm.WindowState = FormWindowState.Normal;
+                networkConnectionForm.BringToFront();
+            }
+        }
+
+        private void OnNetworkStatusChanged(bool isConnected, string statusText)
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated)
+                return;
+
+            try
+            {
+                if (InvokeRequired)
+                    BeginInvoke(new Action(() => UpdateConnectionLabel(isConnected)));
+                else
+                    UpdateConnectionLabel(isConnected);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private void UpdateConnectionLabel(bool isConnected)
+        {
+            if (IsDisposed || lblConnection.IsDisposed)
+                return;
+
+            lblConnection.Text = isConnected ? "● Connected" : "● Disconnected";
+            lblConnection.ForeColor = isConnected
+                ? Color.FromArgb(49, 227, 128)
+                : Color.FromArgb(235, 87, 87);
+        }
+
+        private async Task ShutdownNetworkAsync()
+        {
+            NetworkManager.Instance.ConnectionStatusChanged -= OnNetworkStatusChanged;
+            if (NetworkManager.Instance.IsConnected)
+            {
+                await NetworkManager.Instance.DisconnectAsync();
+            }
         }
     }
 }
