@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -16,12 +17,12 @@ namespace WinFormsApp2.classes
         private TcpClient? _client;
         private NetworkStream? _stream;
         private CancellationTokenSource? _cts;
-        private CancellationTokenSource? _pendingConnectCts;
         private Task? _receiveLoopTask;
 
+        private readonly HashSet<CancellationTokenSource> _pendingConnectCts = new();
         private readonly SemaphoreSlim _connectionLock = new(1, 1);
         private readonly SemaphoreSlim _sendLock = new(1, 1);
-        private readonly object _connectCtsSync = new();
+        private readonly object _pendingCtsSync = new();
 
         public bool IsConnected => _client != null && _client.Connected;
         public string CurrentServerIP { get; private set; } = "127.0.0.1";
@@ -46,16 +47,20 @@ namespace WinFormsApp2.classes
                 throw new ArgumentException("Port number must be between 1 and 65535.");
 
             using CancellationTokenSource attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            lock (_connectCtsSync)
-            {
-                _pendingConnectCts = attemptCts;
-            }
+            RegisterPendingConnectCts(attemptCts);
 
             bool lockAcquired = false;
+            TcpClient? ownedClient = null;
+            NetworkStream? ownedStream = null;
+            CancellationTokenSource? ownedReceiveCts = null;
+
             try
             {
                 await _connectionLock.WaitAsync(attemptCts.Token);
                 lockAcquired = true;
+
+                // فحص الإلغاء فور الحصول على القفل وقبل لمس أي موارد
+                attemptCts.Token.ThrowIfCancellationRequested();
 
                 if (IsConnected)
                 {
@@ -65,52 +70,82 @@ namespace WinFormsApp2.classes
 
                 await CleanupConnectionInternalAsync();
 
-                var client = new TcpClient();
-                var receiveCts = new CancellationTokenSource();
+                ownedClient = new TcpClient();
+                ownedReceiveCts = new CancellationTokenSource();
 
-                _client = client;
-                _cts = receiveCts;
-                CurrentServerIP = ipAddress.Trim();
+                string targetIp = ipAddress.Trim();
+                CurrentServerIP = targetIp;
                 CurrentPort = port;
 
-                LogAdded?.Invoke($"[Connecting] Connecting to {CurrentServerIP}:{CurrentPort}...");
-                await client.ConnectAsync(CurrentServerIP, CurrentPort, attemptCts.Token);
+                LogAdded?.Invoke($"[Connecting] Connecting to {targetIp}:{port}...");
+                await ownedClient.ConnectAsync(targetIp, port, attemptCts.Token);
 
-                _stream = client.GetStream();
+                attemptCts.Token.ThrowIfCancellationRequested();
+
+                ownedStream = ownedClient.GetStream();
+
+                // نقل ملكية الاتصال للحقول المشتركة فقط بعد نجاح الاتصال بالكامل تحت حماية القفل
+                _client = ownedClient;
+                _stream = ownedStream;
+                _cts = ownedReceiveCts;
+
                 ConnectionStatusChanged?.Invoke(true, "Connected");
-                LogAdded?.Invoke($"[Connected] Connected to {CurrentServerIP}:{CurrentPort}");
+                LogAdded?.Invoke($"[Connected] Connected to {targetIp}:{port}");
 
-                // بدء استقبال الرسايل باستمرار في الخلفية مع الاحتفاظ بالـ Task لتنظيفه عند الإغلاق
-                _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(receiveCts.Token));
+                TcpClient loopClient = ownedClient;
+                NetworkStream loopStream = ownedStream;
+                CancellationToken loopToken = ownedReceiveCts.Token;
+
+                // تم نقل الملكية بنجاح فلا يتم التخلص منها في بلوك الفشل المحلي
+                ownedClient = null;
+                ownedStream = null;
+                ownedReceiveCts = null;
+
+                _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(loopClient, loopStream, loopToken));
             }
             catch (OperationCanceledException)
             {
-                await CleanupConnectionInternalAsync();
-                ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                // تنظيف الموارد المحلية الخاصة بهذه المحاولة فقط بدون لمس أي اتصال آخر
+                DisposeLocalAttemptResources(ownedClient, ownedStream, ownedReceiveCts);
+
+                if (lockAcquired)
+                {
+                    await CleanupConnectionInternalAsync();
+                    ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                }
+
                 LogAdded?.Invoke("[Cancelled] Connection attempt was cancelled.");
                 throw;
             }
             catch (SocketException ex)
             {
-                await CleanupConnectionInternalAsync();
-                ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                DisposeLocalAttemptResources(ownedClient, ownedStream, ownedReceiveCts);
+
+                if (lockAcquired)
+                {
+                    await CleanupConnectionInternalAsync();
+                    ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                }
+
                 LogAdded?.Invoke($"[Connection Failed] Server unreachable: {ex.Message}");
                 throw;
             }
             catch (Exception ex)
             {
-                await CleanupConnectionInternalAsync();
-                ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                DisposeLocalAttemptResources(ownedClient, ownedStream, ownedReceiveCts);
+
+                if (lockAcquired)
+                {
+                    await CleanupConnectionInternalAsync();
+                    ConnectionStatusChanged?.Invoke(false, "Disconnected");
+                }
+
                 LogAdded?.Invoke($"[Error] {ex.Message}");
                 throw;
             }
             finally
             {
-                lock (_connectCtsSync)
-                {
-                    if (ReferenceEquals(_pendingConnectCts, attemptCts))
-                        _pendingConnectCts = null;
-                }
+                UnregisterPendingConnectCts(attemptCts);
 
                 if (lockAcquired)
                     _connectionLock.Release();
@@ -158,23 +193,21 @@ namespace WinFormsApp2.classes
             }
         }
 
-        private async Task ReceiveLoopAsync(CancellationToken token)
+        private async Task ReceiveLoopAsync(TcpClient ownedClient, NetworkStream ownedStream, CancellationToken token)
         {
             byte[] buffer = new byte[4096];
             char[] charBuffer = new char[4096];
             Decoder utf8Decoder = Encoding.UTF8.GetDecoder();
             StringBuilder messageBuffer = new();
-            NetworkStream? stream = _stream;
 
             try
             {
-                while (!token.IsCancellationRequested && stream != null && IsConnected)
+                while (!token.IsCancellationRequested && ownedClient.Connected)
                 {
-                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, token);
+                    int bytesRead = await ownedStream.ReadAsync(buffer, 0, buffer.Length, token);
 
                     if (bytesRead == 0)
                     {
-                        // تفريغ أي بايتات متبقية في الـ Decoder عند إغلاق السيرفر
                         int trailingChars = utf8Decoder.GetChars(Array.Empty<byte>(), 0, 0, charBuffer, 0, flush: true);
                         if (trailingChars > 0)
                             messageBuffer.Append(charBuffer, 0, trailingChars);
@@ -183,7 +216,6 @@ namespace WinFormsApp2.classes
                         break;
                     }
 
-                    // فك تشفير UTF-8 بشكل تراكمي لمنع تلف الحروف العربية المقسمة على أكثر من Read
                     int charsDecoded = utf8Decoder.GetChars(buffer, 0, bytesRead, charBuffer, 0, flush: false);
                     if (charsDecoded > 0)
                     {
@@ -232,7 +264,8 @@ namespace WinFormsApp2.classes
                     await _connectionLock.WaitAsync();
                     try
                     {
-                        if (!token.IsCancellationRequested)
+                        // تنظيف الحالة المشتركة فقط إذا كان هذا اللوب ما زال يملك الاتصال النشط الحالي
+                        if (!token.IsCancellationRequested && ReferenceEquals(_client, ownedClient))
                         {
                             CleanupSocketsOnly();
                             DisposeReceiveCts();
@@ -284,7 +317,7 @@ namespace WinFormsApp2.classes
 
         public async Task DisconnectAsync(string reason = "Disconnected by user")
         {
-            CancelPendingConnectAttempt();
+            CancelAllPendingConnectAttempts();
 
             await _connectionLock.WaitAsync();
             try
@@ -311,12 +344,47 @@ namespace WinFormsApp2.classes
             await ConnectAsync(CurrentServerIP, CurrentPort);
         }
 
-        private void CancelPendingConnectAttempt()
+        private void RegisterPendingConnectCts(CancellationTokenSource cts)
         {
-            lock (_connectCtsSync)
+            lock (_pendingCtsSync)
             {
-                try { _pendingConnectCts?.Cancel(); } catch { }
+                _pendingConnectCts.Add(cts);
             }
+        }
+
+        private void UnregisterPendingConnectCts(CancellationTokenSource cts)
+        {
+            lock (_pendingCtsSync)
+            {
+                _pendingConnectCts.Remove(cts);
+            }
+        }
+
+        private void CancelAllPendingConnectAttempts()
+        {
+            CancellationTokenSource[] pending;
+            lock (_pendingCtsSync)
+            {
+                pending = new CancellationTokenSource[_pendingConnectCts.Count];
+                _pendingConnectCts.CopyTo(pending);
+            }
+
+            foreach (var cts in pending)
+            {
+                try { cts.Cancel(); } catch { }
+            }
+        }
+
+        private static void DisposeLocalAttemptResources(
+            TcpClient? client,
+            NetworkStream? stream,
+            CancellationTokenSource? cts)
+        {
+            try { stream?.Close(); } catch { }
+            try { stream?.Dispose(); } catch { }
+            try { client?.Close(); } catch { }
+            try { client?.Dispose(); } catch { }
+            try { cts?.Dispose(); } catch { }
         }
 
         private async Task CleanupConnectionInternalAsync()
