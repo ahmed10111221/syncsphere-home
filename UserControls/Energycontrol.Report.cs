@@ -11,8 +11,10 @@ namespace SmartHome
     {
         private readonly EnergyReportService energyReportService = new();
         private CancellationTokenSource? energyReportCts;
+        private Task? pendingEnergyReportCancelTask;
         private EnergyReportResult? lastEnergyReport;
         private bool energyReportRunning;
+        private int reportRunSequence;
 
         private Panel? pnlEnergyReport;
         private Button? btnJumpEnergyReport;
@@ -82,7 +84,7 @@ namespace SmartHome
 
             Label lblReportSubtitle = new Label
             {
-                Text = "Runs asynchronously via Task.Run + async/await with live IProgress<T> reporting and cooperative CancellationTokenSource cancellation.",
+                Text = "Runs asynchronously via Task.Run + async/await with reading-based IProgress<T> and CancellationTokenSource cancellation (includes simulated usage).",
                 Font = reportSubFont,
                 ForeColor = Color.FromArgb(184, 179, 218),
                 BackColor = Color.Transparent,
@@ -359,15 +361,22 @@ namespace SmartHome
             EnergyReportPeriod period = GetSelectedEnergyReportPeriod();
             int userId = UserSession.UserID;
 
-            energyReportCts?.Dispose();
-            energyReportCts = new CancellationTokenSource();
-            CancellationToken token = energyReportCts.Token;
+            // Clear any previous report immediately so a failed or cancelled run can never export stale data.
+            lastEnergyReport = null;
+            int runId = ++reportRunSequence;
+
+            CancellationTokenSource currentCts = new CancellationTokenSource();
+            energyReportCts = currentCts;
+            pendingEnergyReportCancelTask = null;
+            CancellationToken token = currentCts.Token;
 
             SetEnergyReportRunningState(true);
             SafeReportUiUpdate(() =>
             {
                 if (pbEnergyReport != null) pbEnergyReport.Value = 0;
                 if (lblEnergyReportPercent != null) lblEnergyReportPercent.Text = "0%";
+                if (lblReportSummaryBanner != null)
+                    lblReportSummaryBanner.Text = $"Report Summary: Calculating ({EnergyReportService.GetPeriodLabel(period)})...";
                 if (dgvEnergyReport != null) dgvEnergyReport.Rows.Clear();
                 if (lstEnergyReportLog != null)
                 {
@@ -381,11 +390,14 @@ namespace SmartHome
             // Progress<T> captures the WinForms SynchronizationContext for thread-safe GUI updates
             IProgress<EnergyReportProgress> progress = new Progress<EnergyReportProgress>(reportProgress =>
             {
-                if (IsDisposed || Disposing)
+                if (IsDisposed || Disposing || !energyReportRunning || runId != reportRunSequence)
                     return;
 
                 SafeReportUiUpdate(() =>
                 {
+                    if (!energyReportRunning || runId != reportRunSequence)
+                        return;
+
                     int clamped = Math.Clamp(reportProgress.Percentage, 0, 100);
                     if (pbEnergyReport != null)
                         pbEnergyReport.Value = clamped;
@@ -412,17 +424,25 @@ namespace SmartHome
                 if (IsDisposed || Disposing)
                     return;
 
+                // Seal out any delayed Progress<T> callbacks from overwriting the completed UI state.
+                reportRunSequence++;
                 lastEnergyReport = result;
                 RenderEnergyReportResult(result);
             }
             catch (OperationCanceledException)
             {
+                reportRunSequence++;
+                lastEnergyReport = null;
+
                 if (!IsDisposed && !Disposing)
                 {
                     SafeReportUiUpdate(() =>
                     {
                         if (pbEnergyReport != null) pbEnergyReport.Value = 0;
                         if (lblEnergyReportPercent != null) lblEnergyReportPercent.Text = "0%";
+                        if (dgvEnergyReport != null) dgvEnergyReport.Rows.Clear();
+                        if (lblReportSummaryBanner != null)
+                            lblReportSummaryBanner.Text = "Report Summary: Report generation cancelled — no report available to export.";
                         SetEnergyReportStatus(
                             EnergyOperationState.Cancelled,
                             "Cancelled — Report generation was stopped safely. You may start a new report anytime.");
@@ -432,10 +452,18 @@ namespace SmartHome
             }
             catch (Exception ex)
             {
+                reportRunSequence++;
+                lastEnergyReport = null;
+
                 if (!IsDisposed && !Disposing)
                 {
                     SafeReportUiUpdate(() =>
                     {
+                        if (pbEnergyReport != null) pbEnergyReport.Value = 0;
+                        if (lblEnergyReportPercent != null) lblEnergyReportPercent.Text = "0%";
+                        if (dgvEnergyReport != null) dgvEnergyReport.Rows.Clear();
+                        if (lblReportSummaryBanner != null)
+                            lblReportSummaryBanner.Text = "Report Summary: Report generation failed — no report available to export.";
                         SetEnergyReportStatus(
                             EnergyOperationState.Failed,
                             $"Failed — {ex.Message}");
@@ -451,8 +479,16 @@ namespace SmartHome
             }
             finally
             {
-                energyReportCts?.Dispose();
-                energyReportCts = null;
+                if (pendingEnergyReportCancelTask != null)
+                {
+                    try { await pendingEnergyReportCancelTask; } catch { }
+                    pendingEnergyReportCancelTask = null;
+                }
+
+                if (ReferenceEquals(energyReportCts, currentCts))
+                    energyReportCts = null;
+
+                currentCts.Dispose();
 
                 if (!IsDisposed && !Disposing)
                 {
@@ -464,22 +500,35 @@ namespace SmartHome
 
         private void BtnCancelEnergyReport_Click(object? sender, EventArgs e)
         {
-            if (energyReportCts == null || energyReportCts.IsCancellationRequested)
+            CancellationTokenSource? cts = energyReportCts;
+            if (cts == null)
                 return;
 
-            if (btnCancelEnergyReport != null)
+            try
             {
-                btnCancelEnergyReport.Enabled = false;
-                btnCancelEnergyReport.Text = "Cancelling...";
-            }
+                if (cts.IsCancellationRequested)
+                    return;
 
-            SetEnergyReportStatus(EnergyOperationState.Processing, "Cancelling background calculation safely...");
-            energyReportCts.Cancel();
+                if (btnCancelEnergyReport != null)
+                {
+                    btnCancelEnergyReport.Enabled = false;
+                    btnCancelEnergyReport.Text = "Cancelling...";
+                }
+
+                SetEnergyReportStatus(EnergyOperationState.Processing, "Cancelling background calculation safely...");
+                pendingEnergyReportCancelTask = cts.CancelAsync();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already completed and disposed.
+            }
         }
 
         private async void BtnExportEnergyReport_Click(object? sender, EventArgs e)
         {
-            if (lastEnergyReport == null || energyReportRunning || IsDisposed)
+            EnergyReportResult? reportToExport = lastEnergyReport;
+            if (reportToExport == null || energyReportRunning || IsDisposed ||
+                (dgvEnergyReport != null && dgvEnergyReport.Rows.Count == 0))
                 return;
 
             using var dialog = new SaveFileDialog
@@ -492,6 +541,9 @@ namespace SmartHome
             if (dialog.ShowDialog(this) != DialogResult.OK)
                 return;
 
+            if (IsDisposed || energyReportRunning || !ReferenceEquals(lastEnergyReport, reportToExport))
+                return;
+
             if (btnExportEnergyReport != null)
             {
                 btnExportEnergyReport.Enabled = false;
@@ -500,7 +552,7 @@ namespace SmartHome
 
             try
             {
-                await energyReportService.ExportReportToCsvAsync(lastEnergyReport, dialog.FileName);
+                await energyReportService.ExportReportToCsvAsync(reportToExport, dialog.FileName);
                 AppendEnergyReportLog($"[{DateTime.Now:HH:mm:ss}] Exported report to {dialog.FileName}");
                 SetEnergyReportStatus(EnergyOperationState.Completed, $"Completed — Report exported to {System.IO.Path.GetFileName(dialog.FileName)}");
             }
@@ -527,6 +579,9 @@ namespace SmartHome
         {
             SafeReportUiUpdate(() =>
             {
+                if (pbEnergyReport != null) pbEnergyReport.Value = 100;
+                if (lblEnergyReportPercent != null) lblEnergyReportPercent.Text = "100%";
+
                 if (lblReportSummaryBanner != null)
                 {
                     lblReportSummaryBanner.Text =
@@ -708,17 +763,21 @@ namespace SmartHome
 
         private void DisposeEnergyReportModule()
         {
-            try
-            {
-                energyReportCts?.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Already disposed cleanly.
-            }
+            reportRunSequence++;
+            lastEnergyReport = null;
 
-            energyReportCts?.Dispose();
-            energyReportCts = null;
+            CancellationTokenSource? cts = energyReportCts;
+            if (cts != null)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Already disposed cleanly.
+                }
+            }
 
             reportTitleFont?.Dispose();
             reportSubFont?.Dispose();
