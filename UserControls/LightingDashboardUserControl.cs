@@ -86,12 +86,37 @@ public partial class LightingDashboardUserControl : UserControl
     private void DisposeLighting(object? sender, EventArgs e)
     {
         Disposed -= DisposeLighting;
+        DeviceNetworkSync.DeviceUpdated -= OnNetworkDeviceUpdated;
+        DeviceNetworkSync.CommandFailed -= OnNetworkCommandFailed;
         refreshTimer.Stop();
         refreshTimer.Dispose();
         lifetime.Cancel();
         lifetime.Dispose();
     }
+    
+    private void OnNetworkDeviceUpdated(int deviceId, bool isOn)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated)
+            return;
 
+        BeginInvoke(() =>
+        {
+            if (Active && !busy)
+                StartRefresh();
+        });
+    }
+
+    private void OnNetworkCommandFailed(string errorMessage)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated)
+            return;
+
+        BeginInvoke(() =>
+        {
+            if (Active)
+                SetStatus($"Server error: {errorMessage}");
+        });
+    }
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
@@ -176,6 +201,9 @@ public partial class LightingDashboardUserControl : UserControl
             if (pendingRefresh is { } pending)
                 await pending;
             token.ThrowIfCancellationRequested();
+
+            var previousStates = snapshot.Devices.ToDictionary(d => d.Id, d => d.On);
+
             var result = await repository.ChangeAsync(userId, change, token);
             if (!Active || token.IsCancellationRequested)
                 return;
@@ -186,6 +214,29 @@ public partial class LightingDashboardUserControl : UserControl
                 result.Changed == 0 ? "The selected lights already have these settings." :
                 $"Updated {result.Changed} light(s).";
             await RefreshAsync(token);
+
+            if (result.Changed > 0)
+            {
+                var changedLights = snapshot.Devices
+                    .Where(d => previousStates.TryGetValue(d.Id, out bool wasOn) && wasOn != d.On)
+                    .ToList();
+
+                if (changedLights.Count == 0 && change.DeviceId is int targetId &&
+                    snapshot.Devices.Find(d => d.Id == targetId) is { } singleLight)
+                {
+                    changedLights.Add(singleLight);
+                }
+
+                foreach (var light in changedLights)
+                {
+                    var sendResult = await DeviceNetworkSync.SendDeviceControlAsync(light.Id, light.On);
+                    if (!sendResult.Sent && sendResult.WarningMessage is not null)
+                    {
+                        message = sendResult.WarningMessage;
+                        break;
+                    }
+                }
+            }
 
             if (result.Changed > 0 && change.Action is LightingAction.Power or LightingAction.Night or LightingAction.Relax)
             {
