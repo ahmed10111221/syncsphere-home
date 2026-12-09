@@ -132,6 +132,21 @@ namespace WinFormsApp2.classes
                 new("@ExpectedState", SqlDbType.Bit) { Value = device.IsOn }) == 1;
         }
 
+        internal static void SyncPowerFromNetwork(int deviceId, bool isOn)
+        {
+            int userId = UserSession.UserID;
+            if (userId <= 0) return;
+
+            DatabaseHelper.ExecuteNonQuery("""
+                UPDATE D SET IsOn = @IsOn
+                FROM dbo.Devices D INNER JOIN dbo.Rooms R ON R.RoomID = D.RoomID
+                WHERE D.DeviceID = @DeviceID AND R.UserID = @UserID AND D.IsOn <> @IsOn;
+                """,
+                IntParameter("@UserID", userId),
+                IntParameter("@DeviceID", deviceId),
+                new("@IsOn", SqlDbType.Bit) { Value = isOn });
+        }
+
         // The same preview runs again under serializable isolation before deleting.
         private const string DeletePreviewQuery = """
             SELECT (SELECT COUNT_BIG(*) FROM dbo.EnergyReadings WHERE DeviceID = D.DeviceID),

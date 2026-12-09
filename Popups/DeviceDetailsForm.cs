@@ -67,7 +67,8 @@ namespace WinFormsApp2.Popups
                 DialogResult = DialogResult.OK;
         }
 
-        private void ChangePower(DeviceRecord device)
+       
+            private async void ChangePower(DeviceRecord device)
         {
             using var form = new DevicePopup(device.Name, device.Room.Name, device.IsOn);
             if (form.ShowDialog(this) != DialogResult.OK || form.IsOn == device.IsOn)
@@ -81,6 +82,13 @@ namespace WinFormsApp2.Popups
                         Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     DialogResult = DialogResult.Retry;
                     return;
+                }
+
+                var sendResult = await DeviceNetworkSync.SendDeviceControlAsync(device.DeviceId, form.IsOn);
+                if (!sendResult.Sent && sendResult.WarningMessage is not null)
+                {
+                    MessageBox.Show(this, sendResult.WarningMessage, Text,
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
 
                 DialogResult = DialogResult.OK;
